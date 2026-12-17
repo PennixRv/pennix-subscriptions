@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+import sys
 import unittest
 from contextlib import closing, nullcontext
 from copy import deepcopy
@@ -65,6 +66,122 @@ process.stdout.write(s.subMod(input, "clash"));""",
 
 
 class ProfileTest(unittest.TestCase):
+    def test_pokemon_groups_use_stable_order_and_keep_withdrawal_across_new_snapshots(self):
+        now = 20 * HOUR
+        nodes = [NODE, OTHER, *(NODE | {"name": f"Pokemon|SG|{i}", "port": 450 + i}
+                               for i in (1, 2, 3))]
+        ids = {name: pair[1] for name, pair in explicit_paths(nodes).items()}
+        a, b, c = (ids[f"Pokemon|SG|{i}"] for i in (1, 2, 3))
+        state = {"outage": False, "round": now, "speed": {
+            c: {"observed_at": now, "payload_bytes": 4_000_000, "duration": 1.0, "valid": True}},
+                 "records": [asdict(Observation(identity, "health", now, now, "success"))
+                             for identity in ids.values()]}
+        for identity in (a, b, c):
+            state["records"].append(asdict(Observation(identity, "exit", now, now, "success", "SG", "8.8.8.8")))
+        for identity, country in ((a, "SG"), (b, "SG"), (ids[NODE["name"]], "US")):
+            state["records"].append(asdict(Observation(identity, "openai", now, now, "success", country)))
+        state["records"].append(asdict(Observation(ids[NODE["name"]], "exit", now, now, "success", "US", "8.8.8.8")))
+        sg = publisher.CHATGPT_SG
+        def render(prior, policy):
+            orders = {}
+            for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+                                          now, full_names=True, preferred_order=prior,
+                                          withdrawals=policy, orders=orders).values():
+                result = publisher.guarded_at(raw, wire, now)
+                self.assertEqual(result, yaml.safe_load(js_render(raw, now, publisher.guarded_script(
+                    {raw["x-home-snapshot"]: wire}))))
+                self.assertEqual(group(result, sg)["type"], "fallback")
+                self.assertEqual(group(result, publisher.DEFAULT)["proxies"],
+                                 [f"{publisher.DEFAULT} · {v}" for v in ("Dasho", "Liangxin", "Pokemon|备用")])
+                self.assertEqual(group(result, f"{publisher.DEFAULT} · Pokemon|备用")["proxies"], ["Pokemon|SG|3"])
+                self.assertEqual(group(result, publisher.TELEGRAM_GROUP)["proxies"],
+                                 [f"{publisher.DEFAULT} · Dasho", f"{publisher.DEFAULT} · Liangxin"])
+                self.assertIn("Dasho|US|1", {n["name"] for n in result["proxies"]})
+            return orders
+
+        with TemporaryDirectory() as tmp, patch.object(publisher, "HOME", Path(tmp)):
+            publisher.change_withdrawals("init")
+            self.assertEqual(render({sg: [a, b]}, publisher.read_withdrawals()["paths"])[sg], [a, b])
+            publisher.change_withdrawals("withdraw", a, "synthetic failure")
+            for _ in range(2):
+                self.assertEqual(render({sg: [a, b]}, publisher.read_withdrawals()["paths"])[sg], [b])
+            policy = json.loads(subprocess.check_output([
+                sys.executable, "-c",
+                "import json,sys,publisher; from pathlib import Path; "
+                "publisher.HOME=Path(sys.argv[1]); print(json.dumps(publisher.read_withdrawals()))",
+                tmp,
+            ], cwd=HERE))
+            self.assertEqual(render({sg: [a, b]}, policy["paths"])[sg], [b])
+            with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                with self.assertRaisesRegex(RuntimeError, "policy changed"):
+                    publisher.verify_stability({"chatgpt_withdrawals": 0}, None)
+            publisher.change_withdrawals("release", a, "synthetic recovery")
+            self.assertEqual(render({sg: [b]}, publisher.read_withdrawals()["paths"])[sg], [b, a])
+
+    def test_pokemon_admission_uses_same_receipt_strict_latency_and_exit(self):
+        now = datetime(2026, 12, 17, 10, 55, tzinfo=UTC)
+        measured = (now - timedelta(minutes=2)).isoformat()
+        node = NODE | {"name": "Pokemon|SG|1"}
+        identity = explicit_paths([node])[node["name"]][1]
+        receipt = {"pokemon": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
+        base = dict(source="pokemon", unlock_summary=json.dumps({"providers": [
+            {"provider": "openai", "status": "available", "region": "SG"},
+            {"provider": "claude", "status": "available", "region": "SG"}]}),
+            unlock_check_at=measured, latency_check_at=measured, delay_status="success", landing_ip="8.8.8.8")
+        for delta, exit_ip, expected in (({"delay_time": 499}, "8.8.8.8", 1),
+                                         ({"delay_time": 500}, "8.8.8.8", 0),
+                                         ({"delay_time": 499}, "8.8.4.4", 0),
+                                         ({"delay_time": 499, "latency_check_at": now.isoformat()}, "8.8.8.8", 0)):
+            with self.subTest(delta=delta, exit=exit_ip), patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                result = publisher.native_ai_observations([node], {"p": node["name"]}, {"p": base | delta},
+                                                         now, batch=receipt, exits={identity: exit_ip})
+                self.assertEqual([item.metric for item in result], ["openai"] * expected)
+
+    def test_pokemon_native_job_must_bind_full_source_and_preserve_probe_settings(self):
+        cycle = datetime(2026, 12, 17, 10, tzinfo=UTC)
+        start, end = (cycle - timedelta(minutes=15), cycle - timedelta(minutes=3))
+        update = cycle - timedelta(minutes=30)
+        complete = "订阅更新完成 (新增: 0, 更新: 1, 已存在或跳过: 0, 删除: 0)"
+        with (closing(sqlite3.connect(":memory:")) as db,
+              patch.object(publisher, "POKEMON", {"source": "pokemon", "job": "pokemon-census"})):
+            db.row_factory = sqlite3.Row
+            db.executescript(f"""
+                CREATE TABLE tasks(id,name,type,trigger,status,started_at,completed_at,created_at,result,message,total);
+                CREATE TABLE airports(id,name,enabled,success_count,last_run_time,{publisher.SOURCE_SETTINGS});
+                CREATE TABLE nodes(id,source_id);
+                INSERT INTO nodes VALUES(1,4);
+                CREATE TABLE node_check_jobs(id,name,enabled,profile_id,scope,airport_ids,groups,tags,
+                                             update_before_check,updated_at);
+                CREATE TABLE node_check_profiles(id,updated_at,mode,include_handshake,detect_country,detect_unlock,
+                                                 unlock_providers,latency_url,landing_ip_url,test_url,timeout);
+            """)
+            db.execute("INSERT INTO airports(id,name,enabled,success_count,last_run_time) VALUES(4,'pokemon',1,1,?)",
+                       (update.isoformat(),))
+            db.execute("INSERT INTO tasks VALUES('source','pokemon','sub_update','scheduled','completed',?,?,?,NULL,?,NULL)",
+                       ((update - timedelta(seconds=1)).isoformat(), update.isoformat(), update.isoformat(), complete))
+            db.execute("INSERT INTO tasks VALUES('job','pokemon-census','speed_test','scheduled','completed',?,?,?,?,NULL,1)",
+                       (start.isoformat(), end.isoformat(), start.isoformat(),
+                        json.dumps({"total": 1, "unlockEnabled": True, "unlockProviders": ["openai"]})))
+            db.execute("INSERT INTO node_check_jobs VALUES(4,'pokemon-census',1,5,'filtered','[4]','[]','[]',0,?)",
+                       (end.isoformat(),))
+            db.execute("INSERT INTO node_check_profiles VALUES(5,?,'tcp',1,1,1,'openai','latency','exit','speed',5)",
+                       (update.isoformat(),))
+            members = {"p": dict(id=1, source="pokemon", link="fixture", content_hash="fixture",
+                                 latency_check_at=start.isoformat(), delay_time=499, delay_status="success",
+                                 landing_ip="8.8.8.8", unlock_check_at=start.isoformat(), unlock_summary="{}")}
+            args = db, members, cycle + timedelta(minutes=50), cycle
+            self.assertEqual(publisher.pokemon_inputs(*args)[0], ("job", start, end))
+            for change in ("UPDATE node_check_profiles SET include_handshake=0",
+                           "UPDATE node_check_jobs SET airport_ids='[1,4]'",
+                           "UPDATE node_check_profiles SET mode='mihomo'",
+                           "UPDATE tasks SET total=2 WHERE id='job'"):
+                db.execute("SAVEPOINT invalid")
+                db.execute(change)
+                with self.assertRaises(publisher.NativeUnlockPending):
+                    publisher.pokemon_inputs(*args)
+                db.execute("ROLLBACK TO invalid")
+                db.execute("RELEASE invalid")
+
     def test_source_operator_hints_are_positive_explicit_and_canonical(self):
         for original, hint in {
             "香港 [移动]": "移动",

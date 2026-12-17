@@ -59,7 +59,7 @@ def exit_region(evidence, hint=None):
 
 
 def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None,
-                        region_hints=None):
+                        region_hints=None, pokemon_names=()):
     """Return ordinary, fresh and individual AI expiry sets for one input snapshot.
 
     Health and native unlock are independent: a recovered node may use an
@@ -104,6 +104,11 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
             item = latest.get((identity, business))
             if not item or item.result != "success":
                 continue
+            if name in pokemon_names:
+                if (business != "openai" or item.exit_country != "SG"
+                        or not exit_evidence or exit_evidence.result != "success"):
+                    continue
+                country = "SG"
             expiry = min(normal, item.observed_at + 12 * HOUR)
             if country:
                 if effective_country != country:

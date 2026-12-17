@@ -408,11 +408,12 @@ def controlled_targets(settings):
     return active
 
 
-def collect_round(proxies, settings, prior, *, health_only=False):
+def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None):
     """Keep positive observations; declare negatives only with full controls."""
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
-    paths, entry_counts = ipv4_probe_paths(explicit_paths(proxies), settings["concurrency"])
+    configured = explicit_paths(proxies)
+    paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"])
     started = epoch_ms()
     ended = started
     offered = {identity for _, identity in paths.values()}
@@ -483,8 +484,15 @@ def collect_round(proxies, settings, prior, *, health_only=False):
         return record
     record["outage"] = not complete
     record["records"].extend(asdict(item) for item in first)
+    if throughput_names is not None:
+        speed_paths = {name: value for name, value in paths.items() if name in throughput_names}
+        speed_identities = {value[1] for name, value in configured.items() if name in throughput_names}
+        record["speed"] = {identity: value for identity, value in record["speed"].items()
+                           if identity in speed_identities}
+    else:
+        speed_paths = paths
     if speed and reachable:
-        sample_speed(paths, reachable, speed, record["speed"])
+        sample_speed(speed_paths, reachable, speed, record["speed"])
     record["latencies"], record["backup_latencies"] = (
         {paths[name][1]: duration for name, (target, duration) in latencies.items() if target == endpoint}
         for endpoint in settings["health"]
