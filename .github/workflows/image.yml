@@ -48,10 +48,16 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -o pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag home-subscriptions:local "$image"
-          tested=$(docker image inspect home-subscriptions:local --format '{{.Id}}')
+          # Containerd may report a manifest ID rather than the saved config ID.
+          archive="$RUNNER_TEMP/tested-image.tar"
+          docker image save --output "$archive" home-subscriptions:local
+          config=$(tar -xOf "$archive" manifest.json | jq -er 'if length == 1 then .[0].Config else error("expected one tested image") end')
+          tested="sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d ' ' -f1)"
+          rm "$archive"
           test "$(docker image inspect home-subscriptions:local --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
           manifest=$(docker buildx imagetools inspect --raw "$image" 2>"$RUNNER_TEMP/registry-error") || {
             grep -Eiq 'manifest unknown|: not found$' "$RUNNER_TEMP/registry-error" || {
