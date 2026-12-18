@@ -646,12 +646,20 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
         dl_batch = (batch[0], start.replace(microsecond=0), batch[2])
         if POKEMON:
             dasho = SOURCES[0]
-            sources[dasho] = sources[dasho] | {"chatgpt_observed": snapshot_stamp([
-                [str(value) for value in dl_batch],
-                sorted((row["id"], row["latency_check_at"], row["delay_time"], row["delay_status"],
-                        row["unlock_check_at"], row["unlock_summary"])
-                       for row in members.values() if row["source"] == dasho),
-            ])}
+            count = sum(row["source"] in SOURCES for row in members.values())
+            try:
+                full_census = native_unlock_batch(db, job, now, after, count=count) == batch
+            except NativeUnlockPending:
+                full_census = False
+            sources[dasho] = sources[dasho] | {
+                "chatgpt_full_census": full_census,
+                "chatgpt_observed": snapshot_stamp([
+                    full_census, [str(value) for value in dl_batch],
+                    sorted((row["id"], row["latency_check_at"], row["delay_time"], row["delay_status"],
+                            row["unlock_check_at"], row["unlock_summary"])
+                           for row in members.values() if row["source"] == dasho),
+                ]),
+            }
             source = POKEMON["source"]
             optional = None
             if include_pokemon is not False:
@@ -674,7 +682,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
     return read_native(phase, read)
 
 
-def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None):
+def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None, dasho_full_census=True):
     paths = explicit_paths(proxies)
     exits = exits or {}
     latest = {}
@@ -720,7 +728,7 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             if dasho_openai:
                 latency_at = native_time(row["latency_check_at"])
                 latency = row["delay_time"]
-                if (receipt is None or row["delay_status"] != "success"
+                if (not dasho_full_census or receipt is None or row["delay_status"] != "success"
                         or type(latency) not in (int, float) or not 0 < latency < 1000
                         or latency_at is None or not receipt[1] <= latency_at <= receipt[2]):
                     continue
@@ -1846,7 +1854,8 @@ def build_preview(args, *, native_after=None):
                       for row in rounds]
             dasho_names = {alias: name for alias, name in aliases.items() if name.startswith("D|")}
             observations = native_ai_observations(proxies, dasho_names, members, datetime.now(UTC),
-                                                  batch=batch_receipt)
+                                                  batch=batch_receipt,
+                                                  dasho_full_census=sources[SOURCES[0]]["chatgpt_full_census"])
             ready = {item.identity for item in observations if item.metric == "openai" and item.result == "success"
                      and withdrawals["paths"].get(item.identity, {}).get("state") != "withdrawn"}
             speed_filter["dasho_retry"] = (CLIENT_HEALTH_URL, ready & passes[0] & passes[1])
@@ -1881,8 +1890,9 @@ def build_preview(args, *, native_after=None):
         bundle, batch = rule_snapshot(staging)
         exits = {item["identity"]: item["exit_ip"] for item in round_record["records"]
                  if item["metric"] == "exit" and item["result"] == "success"}
+        dasho_census = {"dasho_full_census": sources[SOURCES[0]]["chatgpt_full_census"]} if POKEMON else {}
         native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
-                                           batch=batch_receipt, exits=exits)
+                                           batch=batch_receipt, exits=exits, **dasho_census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         ordering = {}
         extra = {}

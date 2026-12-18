@@ -204,6 +204,11 @@ def run(kind, long_stream):
         peers["D46"].delay = .015
         for label in (*[name for name in display if name.startswith("D") and name not in ("D33", "D46")], "L69"):
             peers[label].delay = .140
+        dasho_steady = os.getenv("CHECK_DASHO_STEADY") == "1"
+        if dasho_steady:
+            for label in display:
+                if label.startswith("P"):
+                    peers[label].entry = False
         # Only local listeners are substituted; the emitted groups and cadence are unchanged.
         mixed, control = port(), port()
         config.update({"mixed-port": mixed, "external-controller": f"127.0.0.1:{control}",
@@ -239,6 +244,20 @@ def run(kind, long_stream):
         delta = 1
         timeout = int(os.getenv("CLIENT_TEST_TIMEOUT_MS", "5000")) / 1000
         limit = 2 * interval + 4 * timeout + delta + 4
+        if dasho_steady:
+            wait_until(lambda: complete(mixed, "D33"), bool, 20, "initial Dasho")
+            observed = []
+            for delay in (.025, .140):
+                sample = peers["D46"].last_probe
+                peers["D33"].delay, peers["D46"].delay = delay, .005
+                wait_until(lambda: peers["D46"].last_probe, lambda i: i > sample, interval + timeout,
+                           "faster Dasho backup was probed")
+                frames, _ = ws(mixed)
+                assert frames and frames[-1].endswith(":complete")
+                observed.append(frames[-1].split(":", 1)[0])
+            assert old or observed == ["D33", "D33"], (kind, observed)
+            print(json.dumps({"target": kind, "baseline": old, "case": "healthy-dasho", "routed": observed}))
+            return
         wait_until(lambda: complete(mixed, a), bool, 20, "initial Pokemon")
         if long_stream:
             with ThreadPoolExecutor(2) as executor:

@@ -516,7 +516,7 @@ class ProfileTest(unittest.TestCase):
         ), closing(sqlite3.connect(publisher.DB)) as db:
             db.executescript(f"""
                 CREATE TABLE tasks(id, name, type, trigger, status, started_at, completed_at, created_at,
-                                   result, message);
+                                   result, message, total);
                 CREATE TABLE airports(id, name, enabled, success_count, last_run_time, {publisher.SOURCE_SETTINGS});
                 CREATE TABLE nodes(id,source_id,link,link_name,link_country,delay_status,latency_check_at,
                        delay_time,speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash);
@@ -530,7 +530,8 @@ class ProfileTest(unittest.TestCase):
             """)
 
             def task(key, name, kind, status, at, *, result=None, message=None):
-                db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?)",
+                db.execute("INSERT INTO tasks(id,name,type,trigger,status,started_at,completed_at,created_at,"
+                           " result,message) VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (key, name, kind, "scheduled", status, (at - timedelta(seconds=1)).isoformat(),
                             (at + timedelta(seconds=1)).isoformat(), at.isoformat(), result, message))
 
@@ -555,9 +556,16 @@ class ProfileTest(unittest.TestCase):
                     _, _, source_proof, _, source_revision = publisher.guarded_inputs(
                         "job", "fixture", include_pokemon=False)
                     row = source_proof[sources[0]]
-                    return row["input"], row["chatgpt_observed"], source_revision
+                    return row["input"], row["chatgpt_observed"], source_revision, row["chatgpt_full_census"]
 
+                partial = dasho_proof()
+                self.assertFalse(partial[-1])
+                db.execute("UPDATE tasks SET total=3,result=? WHERE id='r1'",
+                           (json.dumps(json.loads(result) | {"total": 3}),))
+                db.commit()
                 before = dasho_proof()
+                self.assertTrue(before[-1])
+                self.assertNotEqual(before[1:3], partial[1:3])
                 for sql in ("delay_time=999", "latency_check_at='changed'", "unlock_summary='changed'"):
                     db.execute(f"UPDATE nodes SET {sql} WHERE id=1")
                     db.commit()
