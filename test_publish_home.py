@@ -82,41 +82,85 @@ class ProfileTest(unittest.TestCase):
             state["records"].append(asdict(Observation(identity, "openai", now, now, "success", country)))
         state["records"].append(asdict(Observation(ids[NODE["name"]], "exit", now, now, "success", "US", "8.8.8.8")))
         sg = publisher.CHATGPT_SG
+        order_key = publisher.POKEMON_ORDER_KEY
+        rates = publisher.pokemon_rates({"p1 [3x]": "Pokemon|SG|1", "p1 [3.0×]": "Pokemon|SG|1",
+                                          "p2": "Pokemon|SG|2", "p3 [8x]": "Pokemon|SG|3"})
+        state["client_health_controls"] = [publisher.CLIENT_HEALTH_URL]
+        state["health_endpoints"] = {ids[NODE["name"]]: {"states": {"a": "success", "b": "success"},
+                                                        "client_ready": [publisher.CLIENT_HEALTH_URL]}}
         def render(prior, policy):
             orders = {}
             for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
                                           now, full_names=True, preferred_order=prior,
-                                          withdrawals=policy, orders=orders).values():
+                                          withdrawals=policy, orders=orders, rates=rates).values():
                 result = publisher.guarded_at(raw, wire, now)
                 self.assertEqual(result, yaml.safe_load(js_render(raw, now, publisher.guarded_script(
                     {raw["x-home-snapshot"]: wire}))))
                 self.assertEqual(group(result, sg)["type"], "fallback")
+                self.assertEqual(group(result, f"{publisher.CHATGPT} · Dasho")["type"], "fallback")
                 self.assertEqual(group(result, publisher.DEFAULT)["proxies"],
-                                 [f"{publisher.DEFAULT} · {v}" for v in ("Dasho", "Liangxin", "Pokemon|备用")])
-                self.assertEqual(group(result, f"{publisher.DEFAULT} · Pokemon|备用")["proxies"], ["Pokemon|SG|3"])
+                                 [f"{publisher.DEFAULT} · {v}" for v in ("Dasho", "Liangxin")])
+                leaves = set(group(result, sg)["proxies"])
+                names = {n["name"] for n in result["proxies"]}
+                self.assertEqual(leaves, {n for n in names if n.startswith("Pokemon|")})
+                self.assertNotIn(order_key, {g["name"] for g in result["proxy-groups"]})
+                self.assertTrue(all(not leaves.intersection(g["proxies"])
+                                    for g in result["proxy-groups"] if g["name"] != sg))
+                # An indirect jump into the parent would bypass rule-mode exclusivity.
+                malformed = {**result, "proxies": wire[0], "proxy-groups": deepcopy(wire[1])}
+                normal = group(malformed, publisher.DEFAULT)
+                normal["proxies"].append(publisher.CHATGPT)
+                with self.assertRaisesRegex(ValueError, "exclusive"):
+                    publisher.guarded_template(malformed, wire[2], wire[3], pokemon_policy=True)
                 self.assertEqual(group(result, publisher.TELEGRAM_GROUP)["proxies"],
-                                 [f"{publisher.DEFAULT} · Dasho", f"{publisher.DEFAULT} · Liangxin"])
+                                 [f"{publisher.DEFAULT} · {source}" for source in ("Dasho", "Liangxin")])
                 self.assertIn("Dasho|US|1", {n["name"] for n in result["proxies"]})
             return orders
 
         with TemporaryDirectory() as tmp, patch.object(publisher, "HOME", Path(tmp)):
             publisher.change_withdrawals("init")
-            self.assertEqual(render({sg: [a, b]}, publisher.read_withdrawals()["paths"])[sg], [a, b])
+            self.assertEqual(render({order_key: [a, b]}, publisher.read_withdrawals()["paths"])[order_key], [b, a])
             publisher.change_withdrawals("withdraw", a, "synthetic failure")
             for _ in range(2):
-                self.assertEqual(render({sg: [a, b]}, publisher.read_withdrawals()["paths"])[sg], [b])
+                self.assertEqual(render({order_key: [a, b]}, publisher.read_withdrawals()["paths"])[order_key], [b])
             policy = json.loads(subprocess.check_output([
                 sys.executable, "-c",
                 "import json,sys,publisher; from pathlib import Path; "
                 "publisher.HOME=Path(sys.argv[1]); print(json.dumps(publisher.read_withdrawals()))",
                 tmp,
             ], cwd=HERE))
-            self.assertEqual(render({sg: [a, b]}, policy["paths"])[sg], [b])
+            self.assertEqual(render({order_key: [a, b]}, policy["paths"])[order_key], [b])
             with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
                 with self.assertRaisesRegex(RuntimeError, "policy changed"):
                     publisher.verify_stability({"chatgpt_withdrawals": 0}, None)
             publisher.change_withdrawals("release", a, "synthetic recovery")
-            self.assertEqual(render({sg: [b]}, publisher.read_withdrawals()["paths"])[sg], [b, a])
+            self.assertEqual(render({order_key: [b]}, publisher.read_withdrawals()["paths"])[order_key], [b, a])
+
+    def test_dasho_native_admission_relaxes_ip_only_for_chatgpt(self):
+        now = datetime(2026, 12, 18, 2, tzinfo=UTC)
+        measured = (now - timedelta(minutes=2)).isoformat()
+        identity = explicit_paths([NODE])[NODE["name"]][1]
+        receipt = {"dasho": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
+        base = dict(source="dasho", unlock_check_at=measured, latency_check_at=measured,
+                    delay_status="success", delay_time=999, landing_ip="8.8.8.8",
+                    unlock_summary=json.dumps({"providers": [
+                        {"provider": provider, "status": "available", "region": "US"}
+                        for provider in ("openai", "gemini", "claude")]}))
+        with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+            for delta, expected in (({}, ["openai"]), ({"delay_time": 1000}, []),
+                                    ({"latency_check_at": now.isoformat()}, [])):
+                result = publisher.native_ai_observations([NODE], {"d": NODE["name"]}, {"d": base | delta},
+                                                         now, batch=receipt, exits={identity: "8.8.4.4"})
+                self.assertEqual([item.metric for item in result], expected)
+
+    def test_pokemon_rates_distinguish_unmarked_and_ambiguous(self):
+        rates = publisher.pokemon_rates({"unmarked": "Pokemon|SG|1",
+                                          "[3x] and [8x]": "Pokemon|SG|2",
+                                          "【0x】": "Pokemon|SG|3",
+                                          "[3x": "Pokemon|SG|4",
+                                          "same [3.0x]": "Pokemon|SG|5",
+                                          "same 【3×】": "Pokemon|SG|5"})
+        self.assertEqual(list(rates.values()), [(1, False), None, None, None, (3, True)])
 
     def test_pokemon_admission_uses_same_receipt_strict_latency_and_exit(self):
         now = datetime(2026, 12, 17, 10, 55, tzinfo=UTC)
@@ -475,7 +519,7 @@ class ProfileTest(unittest.TestCase):
                                    result, message);
                 CREATE TABLE airports(id, name, enabled, success_count, last_run_time, {publisher.SOURCE_SETTINGS});
                 CREATE TABLE nodes(id,source_id,link,link_name,link_country,delay_status,latency_check_at,
-                       speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash);
+                       delay_time,speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash);
                 CREATE TABLE subcription_airports(airport_id,subcription_id);
                 CREATE TABLE subcriptions(id,name,deleted_at);
                 CREATE TABLE system_settings(key,value);
@@ -506,6 +550,21 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual(set(initial), {"one", "two", "three"})
             self.assertEqual(degraded, [])
             self.assertEqual(proof[sources[0]]["at"], (source_at + timedelta(seconds=1)).isoformat())
+            with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                def dasho_proof():
+                    _, _, source_proof, _, source_revision = publisher.guarded_inputs(
+                        "job", "fixture", include_pokemon=False)
+                    row = source_proof[sources[0]]
+                    return row["input"], row["chatgpt_observed"], source_revision
+
+                before = dasho_proof()
+                for sql in ("delay_time=999", "latency_check_at='changed'", "unlock_summary='changed'"):
+                    db.execute(f"UPDATE nodes SET {sql} WHERE id=1")
+                    db.commit()
+                    changed = dasho_proof()
+                    self.assertEqual(changed[0], before[0])
+                    self.assertNotEqual(changed[1:], before[1:])
+                    before = changed
             release = publisher.HOME / "guarded-release.json"
             release.write_text(json.dumps({"sources": proof}))
             db.execute("DELETE FROM nodes WHERE id=2")

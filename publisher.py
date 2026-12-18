@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
 from functools import partial
 from ipaddress import ip_network
 from math import isfinite
@@ -65,7 +66,8 @@ SOURCES = ("source-a", "source-b")
 POKEMON = None
 SOURCE_LABELS = {"D": "Dasho", "L": "Liangxin", "Pokemon": "Pokemon"}
 CHATGPT = "🤖 ChatGPT"
-CHATGPT_SG = f"{CHATGPT} · Pokemon|SG"
+CHATGPT_SG = f"{CHATGPT} · Pokemon"
+POKEMON_ORDER_KEY = f"{CHATGPT} · Pokemon|SG"
 WITHDRAWALS = "chatgpt-withdrawals.json"
 INVENTORY_CIDR = ""
 UPDATE_HOURS = 6
@@ -643,6 +645,13 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
         # Include the latest attempts/commits, even if using previously verified input.
         dl_batch = (batch[0], start.replace(microsecond=0), batch[2])
         if POKEMON:
+            dasho = SOURCES[0]
+            sources[dasho] = sources[dasho] | {"chatgpt_observed": snapshot_stamp([
+                [str(value) for value in dl_batch],
+                sorted((row["id"], row["latency_check_at"], row["delay_time"], row["delay_status"],
+                        row["unlock_check_at"], row["unlock_summary"])
+                       for row in members.values() if row["source"] == dasho),
+            ])}
             source = POKEMON["source"]
             optional = None
             if include_pokemon is not False:
@@ -683,8 +692,6 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 # The native job tests a node link, not a publisher-defined multi-hop path.
                 continue
             observed = exits.get(identity)
-            if observed and row["landing_ip"] and observed != row["landing_ip"]:
-                continue
         if optional:
             latency_at = native_time(row["latency_check_at"])
             latency = row["delay_time"]
@@ -694,7 +701,6 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                     or not receipt[1] <= latency_at <= receipt[2]):
                 continue
             expiry = min(expiry, age_window(row["latency_check_at"], now) or 0)
-        stamp = expiry - 12 * HOUR
         try:
             payload = json.loads(row["unlock_summary"] or "{}")
         except json.JSONDecodeError:
@@ -706,10 +712,26 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             provider = result.get("provider")
             if provider not in AI_SERVICE.values() or (optional and provider != "openai"):
                 continue
+            dasho_openai = POKEMON and name.startswith("D|") and provider == "openai"
+            if receipt is not None and observed and row["landing_ip"] and observed != row["landing_ip"] and not dasho_openai:
+                continue
             region = result.get("region")
             region = region.strip().upper() if isinstance(region, str) else None
+            if dasho_openai:
+                latency_at = native_time(row["latency_check_at"])
+                latency = row["delay_time"]
+                if (receipt is None or row["delay_status"] != "success"
+                        or type(latency) not in (int, float) or not 0 < latency < 1000
+                        or latency_at is None or not receipt[1] <= latency_at <= receipt[2]):
+                    continue
+                stamp = min(expiry, age_window(row["latency_check_at"], now) or 0) - 12 * HOUR
+                if stamp <= 0:
+                    continue
+            else:
+                stamp = expiry - 12 * HOUR
             status = ("success" if result.get("status") == "available"
-                      and (not optional or region == "SG") else "failed")
+                      and (not optional or region == "SG")
+                      and (not dasho_openai or region == "US") else "failed")
             key = identity, provider
             item = Observation(identity, provider, stamp, stamp, status, region)
             prior = latest.get(key)
@@ -744,12 +766,17 @@ def groups(targets, proxies):
     return result
 
 
-def candidate(bundle, proxies, preferred, telegram, domain, geo_origin):
-    rules = bundle["rules"]
+def rule_targets(rules):
     targets = set()
     for rule in rules:
         fields = rule.split(",")
         targets.add(fields[-2] if fields[-1] in {"no-resolve", "src"} else fields[-1])
+    return targets
+
+
+def candidate(bundle, proxies, preferred, telegram, domain, geo_origin):
+    rules = bundle["rules"]
+    targets = rule_targets(rules)
     if not (AI | {TELEGRAM_GROUP}) <= targets:
         raise ValueError("Missing protected subscription rule targets")
     return {
@@ -822,7 +849,7 @@ def snapshot_stamp(wire):
     ).encode("ascii")).hexdigest()
 
 
-def guarded_template(profile, node_until, group_until):
+def guarded_template(profile, node_until, group_until, *, pokemon_policy=False):
     """Keep the unprocessed native YAML safe even when both scripts fail."""
     if any(key in profile for key in ("proxy-providers", "x-home-snapshot",
                                       "x-home-preferred", "x-home-telegram")):
@@ -846,7 +873,9 @@ def guarded_template(profile, node_until, group_until):
         if root["type"] == "fallback":
             full_names = f"{name} · Dasho" in groups_by_name
             expected = [(f"{name} · {SOURCE_LABELS[src] if full_names else src}",
-                         SOURCE_LABELS[src] if full_names else src, "url-test") for src in ("D", "L")]
+                         SOURCE_LABELS[src] if full_names else src,
+                         "fallback" if pokemon_policy and name == CHATGPT and src == "D" else "url-test")
+                        for src in ("D", "L")]
             if full_names and name == CHATGPT and CHATGPT_SG in groups_by_name:
                 expected.insert(0, (CHATGPT_SG, "Pokemon", "fallback"))
             if full_names and name == APPLE_GROUP and f"{name} · Pokemon|备用" in groups_by_name:
@@ -878,6 +907,18 @@ def guarded_template(profile, node_until, group_until):
     if any(set(members) - nodes for members in dependencies.values()):
         raise ValueError("Guarded dialers must reference explicit nodes")
     dependencies.update({name: group["proxies"] for name, group in groups_by_name.items()})
+    if pokemon_policy:
+        pokemon = {name for name in nodes if name.startswith("Pokemon|")}
+        eligibility = group_until.get(CHATGPT_SG, {})
+        if (pokemon != set(eligibility) or any(node_until[name] > eligibility[name] for name in pokemon)
+                or POKEMON_ORDER_KEY in groups_by_name
+                or any((pokemon & set(members) and name != CHATGPT_SG)
+                       or (CHATGPT_SG in members and name != CHATGPT)
+                       or CHATGPT in members
+                       or "Pokemon|备用" in name for name, members in dependencies.items())
+                or rule_targets(profile["rules"]) & (pokemon | {CHATGPT_SG, POKEMON_ORDER_KEY, "GLOBAL"})
+                or any(node.get("dialer-proxy") for node in profile["proxies"] if node["name"] in pokemon)):
+            raise ValueError("Pokemon must be exclusive to its ChatGPT pool")
     settled = {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
     while dependencies:
         ready = {name for name, members in dependencies.items() if set(members) <= settled}
@@ -942,15 +983,33 @@ def operator_hint(original_name):
 def source_operators(aliases):
     by_name = {}
     for original, name in aliases.items():
-        if name.startswith("Pokemon|"):
-            rates = set(re.findall(r"\[\s*([1-9][0-9]*(?:\.[0-9]+)?)\s*[xX×]\s*\]",
-                                   normalize("NFKC", original).replace("【", "[").replace("】", "]")))
-            hint = next(iter(rates)) + "×" if len(rates) == 1 else ""
-        else:
-            hint = operator_hint(original)
+        hint = operator_hint(original) if not name.startswith("Pokemon|") else ""
         if hint:
             by_name.setdefault(name, set()).add(hint)
     return {name: next(iter(hints)) for name, hints in by_name.items() if len(hints) == 1}
+
+
+def pokemon_rates(aliases):
+    """Distinguish unmarked paths from conflicting or unparseable rate marks."""
+    rates = {}
+    invalid = set()
+    for original, name in aliases.items():
+        if not name.startswith("Pokemon|"):
+            continue
+        text = normalize("NFKC", original).replace("【", "[").replace("】", "]")
+        marks = rates.setdefault(name, set())
+        for match in re.finditer(r"\[\s*([0-9]+(?:\.[0-9]+)?)\s*[xX×]\s*\]", text):
+            number = Decimal(match[1])
+            if number <= 0:
+                invalid.add(name)
+            else:
+                marks.add(number)
+        residual = re.sub(r"\[\s*[0-9]+(?:\.[0-9]+)?\s*[xX×]\s*\]", "", text)
+        if re.search(r"(?i)(?:\d\s*[x×](?![a-z])|[×]\s*\d|\[\s*[x×](?:\s*\d|\s*\])|\d\s*倍)", residual):
+            invalid.add(name)
+    return {name: (None if name in invalid or len(marks) > 1 else
+                   (next(iter(marks)), True) if marks else (Decimal(1), False))
+            for name, marks in rates.items()}
 
 
 REGION_TERMS = {
@@ -1020,7 +1079,7 @@ def pokemon_path(path):
 
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
-                 preferred_order=None, orders=None):
+                 preferred_order=None, orders=None, rates=None, released=()):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -1039,6 +1098,14 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                     if identities[name] in stable}
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
+    blocked = {identity for identity, row in (withdrawals or {}).items() if row["state"] == "withdrawn"}
+    if full_names:
+        rates = rates or {}
+        ordinary = {name: (min(expiry, businesses["openai"][name]) if name in pokemon_names else expiry)
+                    for name, expiry in ordinary.items()
+                    if name not in pokemon_paths or (name in pokemon_names and len(paths[name][0]) == 1
+                        and name in businesses["openai"] and identities[name] not in blocked
+                        and rates.get(name) is not None)}
     nodes = [node for node in proxies if node["name"] in ordinary]
     fresh_nodes = set(ordinary) & set(fresh)
     exit_round = {}
@@ -1049,6 +1116,18 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 exit_round[item.identity] = item
     regions = {name: exit_region(exit_round.get(identities[name]), (region_hints or {}).get(name))
                for name in ordinary}
+    dasho_health = observations.get("health_endpoints", {})
+    dasho_controls = CLIENT_HEALTH_URL in observations.get("client_health_controls", ())
+
+    def dasho_verified(name):
+        identity = identities[name]
+        row = dasho_health.get(identity, {})
+        exit_evidence = exit_round.get(identity)
+        return (dasho_controls and exit_evidence is not None and exit_evidence.result == "success"
+                and exit_evidence.exit_country == "US"
+                and len(row.get("states", {})) == 2
+                and set(row["states"].values()) == {"success"}
+                and CLIENT_HEALTH_URL in row.get("client_ready", ()))
     speeds = observations["speed"]
     download = []
     for name in fresh_nodes - pokemon_paths:
@@ -1071,17 +1150,50 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         return name
 
     def chatgpt_order(pool, members):
-        old = (preferred_order or {}).get(pool, [])
+        order_key = POKEMON_ORDER_KEY if pool == CHATGPT_SG else pool
+        old = (preferred_order or {}).get(order_key, [])
         priority = {identity: i for i, identity in enumerate(old)}
-        ordered = sorted(members, key=lambda n: (
-            priority.get(identities[n], len(priority)), int(n.rsplit("|", 1)[-1]), n))
-        if pool == CHATGPT_SG and not old and ordered:
-            main = paths[ordered[0]][0][0]
-            entry = main.get("server"), main.get("port")
-            ordered = [ordered[0], *sorted(ordered[1:], key=lambda n: (
-                (paths[n][0][0].get("server"), paths[n][0][0].get("port")) == entry))]
+        def stable_key(name):
+            return (identities[name] in released, priority.get(identities[name], len(priority)),
+                    int(name.rsplit("|", 1)[-1]), name)
+
+        if pool == CHATGPT_SG:
+            ordered = sorted(members, key=lambda name: (rates[name][0], stable_key(name)))
+        elif pool == f"{CHATGPT} · Dasho":
+            ordered = sorted((name for name in members if identities[name] in priority), key=stable_key)
+            remaining = set(members) - set(ordered)
+            entries, exits = set(), set()
+
+            def route(name):
+                entry = paths[name][0][0]
+                return (entry["server"], entry["port"]), exit_round[identities[name]].exit_ip
+
+            for name in ordered:
+                entry, address = route(name)
+                entries.add(entry)
+                if address:
+                    exits.add(address)
+            while remaining:
+                def rank(name):
+                    entry, address = route(name)
+                    endpoint = dasho_health[identities[name]]
+                    # One late or recovered HEAD is weaker evidence when choosing a new fallback.
+                    head = endpoint.get("client_checks", {}).get(CLIENT_HEALTH_URL, (None, None))[1]
+                    return (identities[name] in released, not address or endpoint.get("client_retested", False),
+                            -(int(entry not in entries) + int(bool(address) and address not in exits)),
+                            head if head is not None else float("inf"), stable_key(name))
+
+                name = min(remaining, key=rank)
+                ordered.append(name)
+                remaining.remove(name)
+                entry, address = route(name)
+                entries.add(entry)
+                if address:
+                    exits.add(address)
+        else:
+            ordered = sorted(members, key=stable_key)
         if orders is not None:
-            orders[pool] = [identities[n] for n in ordered]
+            orders[order_key] = [identities[n] for n in ordered]
         return {n: members[n] for n in ordered}
 
     def source_pools(name, members):
@@ -1090,28 +1202,27 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             pool_name = f"{name} · {SOURCE_LABELS[source] if full_names else source}"
             eligible = {node: members[node] for node in ordinary
                         if node in members and node not in pokemon_paths and node.startswith(source + "|")}
+            dasho_chatgpt = name == CHATGPT and full_names and source == "D"
+            if dasho_chatgpt:
+                eligible = {node: expiry for node, expiry in eligible.items() if dasho_verified(node)}
+                for node in eligible:
+                    if first_exit := dasho_health[identities[node]].get("first_exit"):
+                        eligible[node] = min(eligible[node], first_exit["observed_at"] + 12 * HOUR)
             if name == CHATGPT and full_names:
                 eligible = chatgpt_order(pool_name, eligible)
-            pools.append(test_pool(pool_name, eligible))
+            pools.append(test_pool(pool_name, eligible, "fallback" if dasho_chatgpt else "url-test"))
             if source == "D":
                 auto_groups[-1].update(interval=60, **{"max-failed-times": 2})
         return pools
 
     roots = []
-    reserved = set(businesses["openai"]) & pokemon_names
-    blocked = {identity for identity, row in (withdrawals or {}).items() if row["state"] == "withdrawn"}
-    ordinary_pokemon = {n: ordinary[n] for n in ordinary if n in pokemon_names
-                        and not any(hop["name"] in reserved for hop in paths[n][0])}
-    dl_default = [f"{DEFAULT} · {SOURCE_LABELS[s]}" for s in ("D", "L")]
-    special_fallback = dl_default if ordinary_pokemon else [DEFAULT]
+    special_fallback = [f"{DEFAULT} · {SOURCE_LABELS[source]}" for source in ("D", "L")] if full_names else [DEFAULT]
     for group in config["proxy-groups"]:
         name = group["name"]
         if name in {PREFERRED, BASE, MANUAL}:
             continue
         if name in {DEFAULT, APPLE_GROUP}:
             pools = source_pools(name, ordinary)
-            if ordinary_pokemon:
-                pools.append(test_pool(f"{name} · Pokemon|备用", ordinary_pokemon))
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
         elif name in AI_SERVICE:
             members = {node: businesses[AI_SERVICE[name]][node]
@@ -1144,23 +1255,24 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 targets.append(target_name)
             group = {"name": name, "type": "fallback", "proxies": [*targets, *special_fallback], **test}
         elif name != DIRECT_GROUP:
-            group["proxies"] = [DEFAULT, *(n for n in ordinary if n not in pokemon_names),
-                                *(n for n in ordinary if n in pokemon_names)]
+            group["proxies"] = [DEFAULT, *(n for n in ordinary if n not in pokemon_paths)]
         roots.append(group)
     config["proxy-groups"] = [*roots, *auto_groups]
     for group in config["proxy-groups"]:
         if group["type"] == "fallback":
             group["interval"] = 60
     if "round" in observations:
+        rate_labels = {name: format(rate[0].normalize(), "f") + "×"
+                       for name, rate in (rates or {}).items() if rate and rate[1]}
         ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines, regions,
-                                                    operators or {}, full_names=full_names)
+                                                    (operators or {}) | rate_labels, full_names=full_names)
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
             if "interval" in group:
                 group["interval"] = 120 if group["interval"] == 60 else 600
     return {
-        kind: guarded_template(profile, ordinary, service_deadlines)
+        kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names)
         for kind, profile in profiles.items()
     }
 
@@ -1567,8 +1679,9 @@ def preview(args, *, native_after=None):
 
 
 def stability_binding(paths, sources, probes):
-    return snapshot_stamp({"policy": 1, "paths": paths, "probes": probes,
-                           "sources": [[name, source["input"]] for name, source in sorted(sources.items())]})
+    return snapshot_stamp({"policy": 2, "paths": paths, "probes": probes,
+                           "sources": [[name, source["input"], source.get("chatgpt_observed")]
+                                       for name, source in sorted(sources.items())]})
 
 
 def read_withdrawals():
@@ -1660,7 +1773,9 @@ def build_preview(args, *, native_after=None):
                         or not isinstance(preparation.get("rounds"), list)
                         or len(preparation["rounds"]) > 3):
         raise RuntimeError("Invalid private stability preparation")
-    uncommitted = (preparation.get("slot") == slot and preparation.get("rounds")
+    uncommitted = (preparation.get("policy") == 2
+                   and preparation.get("slot") == slot and preparation.get("rounds")
+                   and epoch_ms() < preparation["rounds"][0]["round"] + 12 * HOUR
                    and previous_release.get("round", 0) < preparation["rounds"][-1]["round"])
     choice = False if POKEMON and uncommitted and preparation.get("pokemon") is False else None
     withdrawals = read_withdrawals() if POKEMON else None
@@ -1687,7 +1802,7 @@ def build_preview(args, *, native_after=None):
         field_fallbacks.clear()
         field_digests.clear()
         inputs, prepared = collect_inventory(False)
-    _, batch_receipt, sources, degraded, source_revision = inputs
+    members, batch_receipt, sources, degraded, source_revision = inputs
     (proxies, _, _, aliases), registry, source_state = prepared
     with_pokemon = bool(POKEMON and POKEMON["source"] in sources)
     if POKEMON and not with_pokemon and not previous_release.get("pokemon_integration"):
@@ -1716,10 +1831,8 @@ def build_preview(args, *, native_after=None):
     explicit = explicit_paths(proxies)
     paths = {name: value[1] for name, value in explicit.items()}
     binding = stability_binding(paths, sources, args.probes)
-    if (preparation.get("input") != binding or preparation.get("slot") != slot
-            or (preparation.get("rounds") and
-                previous_release.get("round", 0) >= preparation["rounds"][-1]["round"])):
-        preparation = {"version": 1, "input": binding, "slot": slot, "paths": paths, "rounds": []}
+    if not uncommitted or preparation.get("input") != binding:
+        preparation = {"version": 1, "policy": 2, "input": binding, "slot": slot, "paths": paths, "rounds": []}
         if POKEMON:
             preparation["pokemon"] = with_pokemon
     rounds = preparation["rounds"]
@@ -1728,6 +1841,15 @@ def build_preview(args, *, native_after=None):
     if len(rounds) < 3:
         speed_filter = ({"throughput_names": {n for n, (path, _) in explicit.items() if not pokemon_path(path)}}
                         if POKEMON else {})
+        if POKEMON and len(rounds) == 2 and all(not row["outage"] for row in rounds):
+            passes = [{item["identity"] for item in row["records"] if item["result"] == "success"}
+                      for row in rounds]
+            dasho_names = {alias: name for alias, name in aliases.items() if name.startswith("D|")}
+            observations = native_ai_observations(proxies, dasho_names, members, datetime.now(UTC),
+                                                  batch=batch_receipt)
+            ready = {item.identity for item in observations if item.metric == "openai" and item.result == "success"
+                     and withdrawals["paths"].get(item.identity, {}).get("state") != "withdrawn"}
+            speed_filter["dasho_retry"] = (CLIENT_HEALTH_URL, ready & passes[0] & passes[1])
         round_record = collect_round(proxies, args.probes, preparation.get("latest", previous),
                                      health_only=len(rounds) < 2, **speed_filter)
         round_record["finished"] = epoch_ms()
@@ -1770,14 +1892,17 @@ def build_preview(args, *, native_after=None):
                         and row["revision"] > previous_release.get("chatgpt_withdrawals", 0)}
             order = {pool: [identity for identity in sequence if identity not in released]
                      for pool, sequence in previous_release.get("chatgpt_order", {}).items()}
-            if not with_pokemon and CHATGPT_SG in order:
-                ordering[CHATGPT_SG] = order[CHATGPT_SG]
+            if previous_release.get("chatgpt_policy") != 2:
+                order.pop(f"{CHATGPT} · Dasho", None)
+            if not with_pokemon and POKEMON_ORDER_KEY in order:
+                ordering[POKEMON_ORDER_KEY] = order[POKEMON_ORDER_KEY]
             extra = {"full_names": True, "withdrawals": withdrawals["paths"],
-                     "preferred_order": order, "orders": ordering}
+                     "preferred_order": order, "orders": ordering,
+                     "rates": pokemon_rates(aliases), "released": released}
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
                                epoch_ms(), operators=source_operators(aliases),
                                region_hints=source_regions(aliases), stable=stable, **extra)
-        if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(CHATGPT_SG):
+        if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(POKEMON_ORDER_KEY):
             # Next eligible round must use new observations, not a replay of three stale passes.
             preparation_path.unlink()
             raise NativeUnlockPending("First Pokemon publication requires at least one qualified SG path")
@@ -1798,7 +1923,7 @@ def build_preview(args, *, native_after=None):
         "snapshots": snapshots,
     }
     if POKEMON:
-        candidate.update(pokemon_integration=True, pokemon_present=with_pokemon,
+        candidate.update(pokemon_integration=True, pokemon_present=with_pokemon, chatgpt_policy=2,
                          chatgpt_withdrawals=withdrawals["revision"], chatgpt_order=ordering)
     candidate["stability"] = {"version": 1, "input": binding, "paths": paths,
                               "rounds": rounds, "snapshots": snapshot_stamp(snapshots)}
@@ -1810,7 +1935,7 @@ def build_preview(args, *, native_after=None):
           "formal download samples", sum(row["valid"] for row in round_record["speed"].values()))
     if POKEMON:
         print("Pokemon source", "present" if with_pokemon else "absent",
-              "ChatGPT SG eligible", len(ordering.get(CHATGPT_SG, ())) if with_pokemon else 0)
+              "ChatGPT SG eligible", len(ordering.get(POKEMON_ORDER_KEY, ())) if with_pokemon else 0)
     return candidate
 
 
@@ -1999,7 +2124,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             profile = guarded_at(raw, wire, epoch_ms())
             # Independently reconstruct and verify the safe base and the wire in state.
             original = {**profile, "proxies": wire[0], "proxy-groups": wire[1]}
-            if guarded_template(original, wire[2], wire[3]) != (raw, wire):
+            if guarded_template(original, wire[2], wire[3], pokemon_policy=bool(POKEMON)) != (raw, wire):
                 raise RuntimeError("Guarded template is not a verified safe base")
             check_core(staging, kind, "guarded-preflight", dump_profile(profile).encode())
 
@@ -2062,7 +2187,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         if POKEMON:
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",
-                                    "chatgpt_order")})
+                                    "chatgpt_order", "chatgpt_policy")})
         if download_guard:
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
                 raise RuntimeError("Rule batch changed before download admission")

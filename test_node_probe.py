@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from node_probe import (
     DOWNLOAD_BLOCK,
+    ExitProbe,
     Throughput,
     collect_round,
     domain_entry,
@@ -18,6 +19,7 @@ from node_probe import (
     health_probe,
     ipv4_probe_paths,
     measure_download,
+    retry_dasho_checks,
     sample_speed,
     speed_band,
     speed_evidence,
@@ -232,7 +234,7 @@ class ProbeTest(unittest.TestCase):
     def test_round_with_failed_control_retains_success_but_not_false_node_failure(self):
         expected = lambda name, path, identity, settings, started: (
             [Observation(identity, "health", started, started, "success")], ("a", 0.1),
-            {"a": "success", "b": "failed"}, ["a"],
+            {"a": "success", "b": "failed"}, {"a": ("success", 0.1)},
         )
         with (patch("node_probe.controlled_targets", side_effect=[["a", "b"], ["a"]]),
               patch("node_probe.client_health_passes", side_effect=[True, True, False]),
@@ -244,7 +246,7 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(result["client_health_controls"], [])
         self.assertEqual(next(iter(result["health_endpoints"].values())),
                          {"observed_at": result["round"], "states": {"a": "success", "b": "unknown"},
-                          "client_ready": ["a"]})
+                          "client_checks": {"a": ("success", 0.1)}, "client_ready": ["a"]})
         self.assertEqual(verified_ipv4_proxies([NODE], result["ipv4_verified"], result["census_completed"]), [NODE])
 
     def test_health_only_warmup_keeps_head_checks_without_exit_or_throughput(self):
@@ -253,7 +255,8 @@ class ProbeTest(unittest.TestCase):
             self.assertNotIn("speed", settings)
             self.assertEqual(settings["client_health"], ["a", "b"])
             return ([Observation(identity, "health", started, started, "success")],
-                    ("a", 0.1), {"a": "success", "b": "success"}, ["a", "b"])
+                    ("a", 0.1), {"a": "success", "b": "success"},
+                    {"a": ("success", 0.1), "b": ("success", 0.1)})
         settings = {"concurrency": 1, "health": ["a", "b"], "timeout": 3,
                     "exit": {"trace": "fixture"}, "speed": {"size": 65536}}
         with (patch("node_probe.controlled_targets", return_value=["a", "b"]),
@@ -265,6 +268,31 @@ class ProbeTest(unittest.TestCase):
         speed.assert_not_called()
         self.assertIn("exit", settings)
         self.assertIn("speed", settings)
+
+    def test_dasho_retry_keeps_controls_and_does_not_overturn_explicit_failure(self):
+        target = "a"
+        settings = {"health": ["a", "b"], "timeout": 5, "concurrency": 2, "exit": {}}
+        paths = {name: ([NODE], name) for name in ("recover", "not_204", "country_conflict")}
+        endpoints = {name: {"states": {"a": "success", "b": "success"}, "client_ready": [],
+                            "client_checks": {"a": (result, None)}}
+                     for name, result in (("recover", "timeout"), ("not_204", "http_403"),
+                                          ("country_conflict", "timeout"))}
+        records = [Observation(name, "exit", 10, 11, result, country)
+                   for name, result, country in (("recover", "unknown", "US"),
+                                                  ("not_204", "success", "US"),
+                                                  ("country_conflict", "failed", None))]
+        with (patch("node_probe.sleep") as wait,
+              patch("node_probe.controlled_targets", return_value=settings["health"]),
+              patch("node_probe.client_health_passes", return_value=True),
+              patch("node_probe.client_health", return_value=("success", .02)) as head,
+              patch("node_probe.core_tunnel", return_value=nullcontext(42)),
+              patch("node_probe.exit_probe", return_value=ExitProbe("success", "US", None, {}))):
+            retry_dasho_checks(paths, settings, 10, endpoints, records, target, set(paths))
+        wait.assert_called_once_with(12)
+        head.assert_called_once_with("a", 42, 5)
+        self.assertEqual(endpoints["recover"]["client_ready"], ["a"])
+        self.assertEqual(endpoints["recover"]["first_exit"]["observed_at"], 11)
+        self.assertEqual([(r.identity, r.result) for r in records[3:]], [("recover", "success")])
 
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}

@@ -157,3 +157,11 @@ class StabilityTest(unittest.TestCase):
         changed[0]["records"].append(deepcopy(changed[0]["records"][0]))
         with self.assertRaisesRegex(ValueError, "Conflicting"):
             stability_deadlines(changed, self.clock, self.urls)
+
+    def test_expired_uncommitted_preparation_restarts_at_first_round(self):
+        self.prepare()
+        self.clock = 16 * HOUR
+        with self.assertRaises(publisher.StabilityPending):
+            publisher.build_preview(self.args)
+        prepared = json.loads((self.home / "guarded-stability.json").read_bytes())
+        self.assertEqual([r["round"] for r in prepared["rounds"]], [self.clock])

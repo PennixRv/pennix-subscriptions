@@ -16,7 +16,7 @@ from os import dup
 from socket import SHUT_RDWR, socket
 from statistics import median
 from threading import Event, Timer
-from time import monotonic, time_ns
+from time import monotonic, sleep, time_ns
 from urllib.parse import urlsplit
 
 from qualification import HOUR, Observation
@@ -200,12 +200,19 @@ def small_probe(url, port, timeout):
         return message.status, monotonic() - start
 
 
-def client_health_passes(url, port, timeout):
+def client_health(url, port, timeout):
+    started = monotonic()
     try:
         with response(url, port, timeout, method="HEAD") as message:
-            return message.status == 204
+            return ("success" if message.status == 204 else f"http_{message.status}", monotonic() - started)
+    except TimeoutError:
+        return "timeout", None
     except (OSError, http.client.HTTPException):
-        return False
+        return "transport_error", None
+
+
+def client_health_passes(url, port, timeout):
+    return client_health(url, port, timeout)[0] == "success"
 
 
 @dataclass(frozen=True)
@@ -388,13 +395,13 @@ def collect_node(name, path, identity, settings, started):
         health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"])
         observations = [Observation(identity, "health", started, epoch_ms(), health)]
         # Ordinary GET evidence cannot establish that stock clients' HEAD probes pass.
-        client_ready = [url for url in settings["client_health"]
-                        if endpoints.get(url) == "success" and client_health_passes(url, port, settings["timeout"])]
+        checks = {url: client_health(url, port, settings["timeout"]) for url in settings["client_health"]
+                  if endpoints.get(url) == "success"}
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"])
             observations.append(Observation(identity, "exit", started, epoch_ms(),
                                             result.result, result.country, result.ip, result.checks))
-        return observations, latency, endpoints, client_ready
+        return observations, latency, endpoints, checks
 
 
 def controlled_targets(settings):
@@ -408,7 +415,56 @@ def controlled_targets(settings):
     return active
 
 
-def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None):
+def retry_dasho_checks(paths, probes, started, endpoints, observations, target, identities):
+    exits = {item.identity: item for item in observations if item.metric == "exit"}
+    eligible = {}
+    for name, (path, identity) in paths.items():
+        row, exit_check = endpoints.get(identity), exits.get(identity)
+        if (identity not in identities or not row or not exit_check
+                or set(row["states"].values()) != {"success"}
+                or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
+            continue
+        head = row["client_checks"].get(target, (None, None))[0]
+        if head not in {"timeout", "success"}:
+            continue
+        if head == "timeout" or exit_check.result == "unknown":
+            eligible[name] = path, identity, head == "timeout", exit_check.result == "unknown"
+    if not eligible:
+        return
+    timeout = probes["timeout"]
+    sleep(12)
+    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, timeout):
+        return
+
+    def measure(item):
+        name, (path, identity, retry_head, retry_exit) = item
+        try:
+            with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False, "hosts": {}}) as port:
+                head = client_health(target, port, timeout) if retry_head else None
+                exit_check = exit_probe(probes["exit"], port, timeout) if retry_exit else None
+                return identity, head, exit_check, epoch_ms()
+        except (RuntimeError, OSError, http.client.HTTPException):
+            return identity, None, None, epoch_ms()
+
+    with ThreadPoolExecutor(max_workers=probes["concurrency"]) as executor:
+        results = list(executor.map(measure, eligible.items()))
+    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, timeout):
+        return
+    for identity, head, result, stamp in results:
+        row = endpoints[identity]
+        row["retest_at"] = stamp
+        if head is not None:
+            row["client_retry"] = head
+            if head[0] == "success":
+                row["client_ready"].append(target)
+                row["client_retested"] = True
+        if result is not None:
+            row["first_exit"] = asdict(exits[identity])
+            observations.append(Observation(identity, "exit", started, stamp, result.result,
+                                            result.country, result.ip, result.checks))
+
+
+def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None, dasho_retry=None):
     """Keep positive observations; declare negatives only with full controls."""
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
@@ -443,14 +499,15 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
             try:
                 return name, collect_node(name, path, identity, active_settings, started)
             except (RuntimeError, OSError, http.client.HTTPException):
-                return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None, {}, [])
+                return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None, {}, {})
 
         with ThreadPoolExecutor(max_workers=settings["concurrency"]) as executor:
-            for name, (observations, latency, states, client_ready) in executor.map(one, sorted(paths.items())):
+            for name, (observations, latency, states, checks) in executor.map(one, sorted(paths.items())):
                 first.extend(observations)
                 health = observations[0]
                 endpoints[health.identity] = {"observed_at": health.observed_at,
-                                              "states": states, "client_ready": client_ready}
+                                              "states": states, "client_checks": checks,
+                                              "client_ready": [url for url in checks if checks[url][0] == "success"]}
                 if latency is not None:
                     latencies[name] = latency
         ended = epoch_ms()
@@ -483,6 +540,10 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     if not reachable and all(item.result != "failed" for item in first):
         return record
     record["outage"] = not complete
+    if complete and not health_only and "exit" in settings and dasho_retry:
+        target, identities = dasho_retry
+        if target in record["client_health_controls"]:
+            retry_dasho_checks(paths, settings, started, endpoints, first, target, identities)
     record["records"].extend(asdict(item) for item in first)
     if throughput_names is not None:
         speed_paths = {name: value for name, value in paths.items() if name in throughput_names}
