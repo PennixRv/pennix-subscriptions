@@ -111,10 +111,12 @@ def main(cert, key):
         first.targets = {f"127.0.0.1:{port}": 0, **second.targets}
         first_port = start(first)
         working = "🌐 链式"
+        alias = "同一路径"
         nodes = [
             {"name": "front", "server": "localhost", "port": first_port, "type": "http"},
             {"name": working, "server": "127.0.0.1", "port": port, "type": "http",
              "dialer-proxy": "front"},
+            {"name": alias, "server": "127.0.0.1", "port": port, "type": "http", "dialer-proxy": "front"},
             {"name": "invalid", "server": "127.0.0.1", "port": port, "type": "http",
              "dialer-proxy": "unlisted"},
             {"name": "v6-only", "server": "::1", "port": port, "type": "http"},
@@ -130,9 +132,11 @@ def main(cert, key):
             {name: identity for name, (_, identity) in explicit_paths(nodes).items()},
             [Observation(**item) for item in result["records"]], result["census_completed"],
         )
-        assert not result["outage"] and set(ordinary) == {"front", working}, (result["outage"], ordinary)
+        assert not result["outage"] and set(ordinary) == {"front", working, alias}, (result["outage"], ordinary)
         assert result["entry_counts"]["ipv6_only_literal"] == 1
         assert set(result["ipv4_verified"]) == {explicit_paths(nodes)[name][1] for name in ordinary}
+        healthy = [row["identity"] for row in result["records"] if row["metric"] == "health" and row["result"] == "success"]
+        assert len(healthy) == len(set(healthy)) == 2, healthy
         assert sum(row["valid"] for row in result["speed"].values()) == 2
         assert sum(first.targets.values()) >= 3 and sum(second.targets.values()) >= 3
         timed = {"size": BLOCKS * len(BLOCK), "window_seconds": 0.55, "minimum_bytes": len(BLOCK),
@@ -140,7 +144,7 @@ def main(cert, key):
         settings["speed"] = timed | {"url": base + "/timed/paced", "budget": 2 * timed["size"],
                                      "count": 2, "timeout": 2}
         observed = collect_round(nodes, settings, {})
-        assert len(observed["speed"]) == 2
+        assert set(observed["speed"]) == set(healthy), observed
         for sample in observed["speed"].values():
             assert sample["valid"] and sample["reason"] == "window_completed", sample
             assert len(BLOCK) <= sample["payload_bytes"] < timed["size"] and sample["duration"] == 0.55, sample
