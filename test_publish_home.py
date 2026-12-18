@@ -523,10 +523,15 @@ class ProfileTest(unittest.TestCase):
                                    result, message, total);
                 CREATE TABLE airports(id, name, enabled, success_count, last_run_time, {publisher.SOURCE_SETTINGS});
                 CREATE TABLE nodes(id,source_id,link,link_name,link_country,delay_status,latency_check_at,
-                       delay_time,speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash);
+                       delay_time,speed,speed_status,speed_check_at,unlock_summary,unlock_check_at,landing_ip,content_hash,
+                       link_port,clash_extra);
                 CREATE TABLE subcription_airports(airport_id,subcription_id);
                 CREATE TABLE subcriptions(id,name,deleted_at);
                 CREATE TABLE system_settings(key,value);
+                CREATE TABLE node_check_jobs(id,name,enabled,profile_id,scope,airport_ids,groups,tags,
+                                             update_before_check,updated_at);
+                CREATE TABLE node_check_profiles(id,updated_at,mode,include_handshake,detect_country,detect_unlock,
+                                                 unlock_providers,latency_url,landing_ip_url,test_url,timeout);
                 INSERT INTO subcriptions VALUES(1,'inventory',NULL);
                 INSERT INTO subcription_airports VALUES(1,1),(2,1);
                 INSERT INTO nodes(id,source_id,link,link_name,content_hash) VALUES
@@ -562,15 +567,34 @@ class ProfileTest(unittest.TestCase):
                     row = source_proof[sources[0]]
                     return row["input"], row["chatgpt_observed"], source_revision, row["chatgpt_full_census"]
 
-                partial = dasho_proof()
-                self.assertFalse(partial[-1])
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "current full unlock census"):
+                    dasho_proof()
                 db.execute("UPDATE tasks SET total=3,result=? WHERE id='r1'",
                            (json.dumps(json.loads(result) | {"total": 3}),))
+                db.execute("INSERT INTO node_check_jobs VALUES(1,'job',1,1,'filtered','[1,3]','[]','[]',0,?)",
+                           (unlock_at.isoformat(),))
+                db.execute("INSERT INTO node_check_profiles VALUES(1,?,'tcp',1,1,1,'openai,gemini','latency','exit','speed',5)",
+                           (source_at.isoformat(),))
+                db.execute("UPDATE nodes SET latency_check_at=?, unlock_check_at=?",
+                           (unlock_at.isoformat(), unlock_at.isoformat()))
+                db.commit()
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "scope or settings"):
+                    dasho_proof()
+                db.execute("UPDATE node_check_jobs SET airport_ids='[1,2]'")
+                db.execute("UPDATE nodes SET latency_check_at=NULL WHERE id=1")
+                db.commit()
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "does not cover the current inventory"):
+                    dasho_proof()
+                db.execute("UPDATE nodes SET latency_check_at=? WHERE id=1", (unlock_at.isoformat(),))
+                task("other", "unrelated", "speed_test", "completed", unlock_at, result=result)
+                db.commit()
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "Overlapping native checks"):
+                    dasho_proof()
+                db.execute("DELETE FROM tasks WHERE id='other'")
                 db.commit()
                 before = dasho_proof()
                 self.assertTrue(before[-1])
-                self.assertNotEqual(before[1:3], partial[1:3])
-                for sql in ("delay_time=999", "latency_check_at='changed'", "unlock_summary='changed'"):
+                for sql in ("delay_time=999", "unlock_summary='changed'"):
                     db.execute(f"UPDATE nodes SET {sql} WHERE id=1")
                     db.commit()
                     changed = dasho_proof()
@@ -933,6 +957,18 @@ process.stdout.write(s.subMod(input, "clash"));
                 with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
                     publisher.original_proxies(members)
                 self.assertEqual(download.call_count, 6)
+
+    def test_missing_render_fields_require_native_binding_or_fixed_policy(self):
+        entry = {"name": "fixture", "type": "hysteria2", "server": "fixture.invalid", "ports": "443,8443"}
+        original = entry | {"port": 443, "skip-cert-verify": False, "hop-interval": 30}
+        row = {"link_port": 443, "clash_extra": "hop-interval: 30\n"}
+        self.assertEqual(publisher.committed_proxy_fields(entry, original, row, "fixture"), original)
+        for key, value in (("port", 444), ("skip-cert-verify", True), ("hop-interval", 40), ("dialer-proxy", "other")):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "not bound to the native commit"):
+                publisher.committed_proxy_fields(entry, original | {key: value}, row, "fixture")
+        for protocol in ("vless", "trojan"):
+            native = {"name": "fixture", "type": protocol}
+            self.assertTrue(publisher.committed_proxy_fields(native, native | {"udp": True}, row, "fixture")["udp"])
 
     def test_source_request_keeps_native_headers_and_never_follows_redirect(self):
         with patch.object(source_fetch.http.client, "HTTPSConnection") as https:

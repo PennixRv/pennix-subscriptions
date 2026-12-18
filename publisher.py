@@ -244,12 +244,14 @@ def read_native(phase, read):
             return result
 
 
-def inventory_rows(db, *, allow_empty_source=False, include_pokemon=False):
+def inventory_rows(db, *, allow_empty_source=False, include_pokemon=False, committed_fields=False):
     sources = (*SOURCES, POKEMON["source"]) if include_pokemon else SOURCES
     # Dasho eligibility still uses latency when Pokemon is absent or excluded.
     latency_column = ", n.delay_time" if POKEMON else ""
+    field_columns = ", n.link_port, n.clash_extra" if committed_fields else ""
     records = db.execute(
-        f"""SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at{latency_column},
+        f"""SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at
+                  {latency_column}{field_columns},
                   n.speed, n.speed_status, n.speed_check_at,
                   n.unlock_summary, n.unlock_check_at, n.landing_ip, n.content_hash, a.name AS source
            FROM nodes n JOIN airports a ON n.source_id=a.id
@@ -271,13 +273,17 @@ def inventory_rows(db, *, allow_empty_source=False, include_pokemon=False):
     return result
 
 
-def snapshot(*, allow_empty_source=False, include_pokemon=False):
+def snapshot(*, allow_empty_source=False, include_pokemon=False, committed_fields=False):
     return read_native("inventory", partial(inventory_rows, allow_empty_source=allow_empty_source,
-                                            include_pokemon=include_pokemon))
+                                            include_pokemon=include_pokemon, committed_fields=committed_fields))
 
 
 def native_inventory(members):
     return {(name, row["id"], row["link"], row["content_hash"]) for name, row in members.items()}
+
+
+def committed_field_inventory(members):
+    return sorted((row["id"], row.get("link_port"), row.get("clash_extra")) for row in members.values())
 
 
 def original_proxies(members, *, degraded=None, retain=()):
@@ -454,6 +460,30 @@ def proxy_identity(entry):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def committed_proxy_fields(entry, original, node, source):
+    extra = yaml.load(node["clash_extra"], Loader=UniqueGuardedKeys) if node["clash_extra"] else {}
+    if not isinstance(extra, dict):
+        raise RuntimeError(f"Unexpected native retained fields for {source}")
+    bound = {}
+    for field, value in original.items():
+        if field in entry:
+            continue
+        if field in extra and value == extra[field]:
+            bound[field] = extra[field]
+        elif field == "port" and entry["type"] == "hysteria2" and str(value) == str(node["link_port"]):
+            bound[field] = node["link_port"]
+        elif field == "flow" and entry["type"] == "vless" and value == "":
+            bound[field] = ""  # Omitted native flow and an explicit empty flow are equivalent.
+        elif field == "skip-cert-verify" and value is False:
+            bound[field] = False
+        elif field == "udp" and type(value) is bool and entry["type"] in {"trojan", "vless"}:
+            # The native link does not record this flag; the managed profile enables UDP for these protocols.
+            bound[field] = True
+        else:
+            raise RuntimeError(f"Original proxy field is not bound to the native commit: {source}/{field}")
+    return bound | entry
+
+
 def managed_proxies(proxies, members, originals, registry, now=None):
     if len(proxies) != len(members) or {node["name"] for node in proxies} != set(members):
         raise RuntimeError("Native inventory differs from the two registered sources")
@@ -471,7 +501,8 @@ def managed_proxies(proxies, members, originals, registry, now=None):
         original = originals[old_name]
         if any(key in entry and entry[key] != value for key, value in original.items()):
             raise RuntimeError(f"Native rendering disagrees with the original {source} proxy")
-        enriched = original | entry
+        enriched = (committed_proxy_fields(entry, original, node, source)
+                    if "clash_extra" in node else original | entry)
         digest = proxy_identity(enriched)
         numbered = registry.setdefault(source, {})
         if digest not in numbered:
@@ -540,6 +571,51 @@ def native_unlock_batch(db, job, now, after=None, *, providers=None, count=None)
     return task, start, end
 
 
+def verify_native_census(db, job, batch, airport_ids, members, services):
+    task, start, end = batch
+    rows = db.execute(
+        """SELECT j.id, j.profile_id, j.scope, j.airport_ids, j.groups, j.tags,
+                  j.update_before_check, j.updated_at AS job_at, p.updated_at AS profile_at,
+                  p.mode, p.include_handshake, p.detect_country, p.detect_unlock,
+                  p.unlock_providers, p.latency_url, p.landing_ip_url, p.test_url, p.timeout
+           FROM node_check_jobs j JOIN node_check_profiles p ON j.profile_id=p.id
+           WHERE j.name=? AND j.enabled=1""", (job,),
+    ).fetchall()
+    if len(rows) != 1:
+        raise NativeUnlockPending("Native census job is not independently configured")
+    row = rows[0]
+    try:
+        reported_ids = json.loads(row["airport_ids"])
+        correct_scope = (row["scope"] == "filtered" and isinstance(reported_ids, list)
+                         and len(reported_ids) == len(airport_ids) and set(reported_ids) == airport_ids
+                         and not json.loads(row["groups"] or "[]") and not json.loads(row["tags"] or "[]"))
+    except (ValueError, TypeError):
+        correct_scope = False
+    profile_at = native_time(row["profile_at"])
+    job_at = native_time(row["job_at"])
+    if (not correct_scope or row["update_before_check"] or row["mode"] != "tcp"
+            or any(row[k] != 1 for k in ("include_handshake", "detect_country", "detect_unlock"))
+            or not set(services) <= set((row["unlock_providers"] or "").split(","))
+            or profile_at is None or profile_at > start or job_at is None
+            or job_at > end + timedelta(seconds=2)):
+        raise NativeUnlockPending("Native census scope or settings do not match its receipt")
+    # Native receipts have totals, not node IDs. Require the matching inventory and
+    # per-node timestamps, and refuse attribution if another native check overlapped.
+    floor = start.replace(microsecond=0)
+    for node in members.values():
+        stamps = [native_time(node[key]) for key in ("latency_check_at", "unlock_check_at")]
+        if not all(stamp is not None and floor <= stamp <= end for stamp in stamps):
+            raise NativeUnlockPending("Native census does not cover the current inventory")
+    for other_start, other_end in db.execute(
+        "SELECT started_at,completed_at FROM tasks WHERE type='speed_test' AND id!=? AND started_at IS NOT NULL",
+        (task,),
+    ):
+        began, finished = native_time(other_start), native_time(other_end)
+        if began is not None and began <= end and (finished is None or finished >= floor):
+            raise NativeUnlockPending("Overlapping native checks obscure census membership")
+    return row
+
+
 def pokemon_inputs(db, members, now, cycle, previous=None):
     source, job = POKEMON["source"], POKEMON["job"]
     current = {name: row for name, row in members.items() if row["source"] == source}
@@ -556,30 +632,7 @@ def pokemon_inputs(db, members, now, cycle, previous=None):
     batch = native_unlock_batch(db, job, now, cycle - timedelta(hours=1),
                                 providers=("openai",), count=count)
     task, start, end = batch
-    rows = db.execute(
-        """SELECT j.id, j.profile_id, j.scope, j.airport_ids, j.groups, j.tags,
-                  j.update_before_check, j.updated_at AS job_at, p.updated_at AS profile_at,
-                  p.mode, p.include_handshake, p.detect_country, p.detect_unlock,
-                  p.unlock_providers, p.latency_url, p.landing_ip_url, p.test_url, p.timeout
-           FROM node_check_jobs j JOIN node_check_profiles p ON j.profile_id=p.id
-           WHERE j.name=? AND j.enabled=1""", (job,),
-    ).fetchall()
-    if len(rows) != 1:
-        raise NativeUnlockPending("Pokemon census job is not independently configured")
-    row = rows[0]
-    try:
-        correct_scope = (row["scope"] == "filtered" and json.loads(row["airport_ids"]) == [airport_id]
-                         and not json.loads(row["groups"] or "[]") and not json.loads(row["tags"] or "[]"))
-    except (ValueError, TypeError):
-        correct_scope = False
-    profile_at = native_time(row["profile_at"])
-    job_at = native_time(row["job_at"])
-    if (not correct_scope or row["update_before_check"] or row["mode"] != "tcp"
-            or any(row[k] != 1 for k in ("include_handshake", "detect_country", "detect_unlock"))
-            or "openai" not in (row["unlock_providers"] or "").split(",")
-            or profile_at is None or profile_at > start or job_at is None
-            or job_at > end + timedelta(seconds=2)):
-        raise NativeUnlockPending("Pokemon census scope or settings do not match its receipt")
+    row = verify_native_census(db, job, batch, {airport_id}, current, ("openai",))
     commit = db.execute(
         """SELECT id,status,started_at,completed_at,message,trigger FROM tasks
            WHERE type='sub_update' AND name=? ORDER BY created_at DESC,id DESC LIMIT 1""",
@@ -616,12 +669,12 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
 
     def read(db):
         try:
-            members = inventory_rows(db, allow_empty_source=True,
+            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON),
                                      include_pokemon=bool(POKEMON and include_pokemon is not False))
         except PokemonFieldsPending:
             if include_pokemon:
                 raise
-            members = inventory_rows(db, allow_empty_source=True)
+            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON))
         batch = native_unlock_batch(db, job, now, after)
         _, start, _ = batch
         local = start.astimezone(timezone(timedelta(hours=8)))
@@ -632,7 +685,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
                    'global_protocol_whitelist','global_protocol_blacklist',
                    'global_node_name_preprocess','cross_airport_dedup_enabled') ORDER BY key"""
         )]
-        sources, degraded, attempts = {}, [], []
+        sources, degraded, attempts, airport_ids = {}, [], [], set()
         for source in SOURCES:
             airports = db.execute(
                 f"SELECT id, success_count, last_run_time, {SOURCE_SETTINGS} "
@@ -641,6 +694,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
             if len(airports) != 1:
                 raise RuntimeError("Expected exactly one enabled native source")
             airport, expected, stamp, *settings = airports[0]
+            airport_ids.add(airport)
             current = {name: row for name, row in members.items() if row["source"] == source}
             actual = {row[0] for row in db.execute("SELECT id FROM nodes WHERE source_id=?", (airport,))}
             if len(actual) != expected or actual != {row["id"] for row in current.values()}:
@@ -686,15 +740,13 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
         dl_batch = (batch[0], start.replace(microsecond=0), batch[2])
         if POKEMON:
             dasho = SOURCES[0]
-            count = sum(row["source"] in SOURCES for row in members.values())
-            try:
-                full_census = native_unlock_batch(db, job, now, after, count=count) == batch
-            except NativeUnlockPending:
-                full_census = False
+            required = {name: row for name, row in members.items() if row["source"] in SOURCES}
+            verified = native_unlock_batch(db, job, now, after, count=len(required))
+            scope = verify_native_census(db, job, verified, airport_ids, required, AI_SERVICE.values())
             sources[dasho] = sources[dasho] | {
-                "chatgpt_full_census": full_census,
+                "chatgpt_full_census": True,
                 "chatgpt_observed": snapshot_stamp([
-                    full_census, [str(value) for value in dl_batch],
+                    tuple(scope), [str(value) for value in dl_batch],
                     sorted((row["id"], row["latency_check_at"], row["delay_time"], row["delay_status"],
                             row["unlock_check_at"], row["unlock_summary"])
                            for row in members.values() if row["source"] == dasho),
@@ -715,7 +767,8 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
             dl_batch = {**dict.fromkeys(SOURCES, dl_batch), source: optional}
         evidence = [attempts, sources, degraded, [str(item) for item in batch]]
         if POKEMON:
-            evidence.append(dl_batch[source] and [str(item) for item in dl_batch[source]])
+            evidence.extend([dl_batch[source] and [str(item) for item in dl_batch[source]],
+                             committed_field_inventory(members)])
         evidence.append(sorted(
             (row["id"], row["unlock_check_at"], row["unlock_summary"], row["landing_ip"])
             for row in members.values()
@@ -1716,18 +1769,20 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
         raise RuntimeError("Existing restricted native inventory is required")
     def read_inventory():
         return snapshot(allow_empty_source=source_fields_degraded is not None,
-                        include_pokemon=bool(POKEMON and include_pokemon))
+                        include_pokemon=bool(POKEMON and include_pokemon), committed_fields=bool(POKEMON))
 
     members = read_inventory()
     inventory = yaml.load(request(API + raw_share["url"]), Loader=UniqueGuardedKeys)["proxies"] or []
     refreshed = read_inventory()
-    if native_inventory(members) != native_inventory(refreshed):
+    if (native_inventory(members) != native_inventory(refreshed)
+            or committed_field_inventory(members) != committed_field_inventory(refreshed)):
         raise RuntimeError("Source changed during native inventory read")
     inventory_state = native_inventory(refreshed)
     if POKEMON and not include_pokemon:
         inventory = [node for node in inventory if node["name"] in refreshed]
     registry_path = HOME / "numbering.json"
     registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
+
     if POKEMON and include_pokemon:
         source = POKEMON["source"]
         try:
@@ -1745,7 +1800,9 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
         for source in SOURCES:
             field_digests[source] = snapshot_stamp({name: originals[name] for name, row in refreshed.items()
                                                     if row["source"] == source})
-    if inventory_state != native_inventory(read_inventory()):
+    current = read_inventory()
+    if (inventory_state != native_inventory(current)
+            or committed_field_inventory(refreshed) != committed_field_inventory(current)):
         raise RuntimeError("Source changed during original proxy field verification")
     return managed_proxies(inventory, refreshed, originals, registry), registry, native_inventory(refreshed)
 
