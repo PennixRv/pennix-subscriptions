@@ -19,6 +19,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify release source
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - name: Test source
         run: |
           python3 -m venv "$RUNNER_TEMP/subscriptions-venv"
@@ -37,6 +41,8 @@ jobs:
             --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
             --mount "type=bind,src=$PWD/smoke_node_probe.py,dst=/app/smoke_node_probe.py,readonly" \
             home-subscriptions:local -W error::ResourceWarning /app/smoke_node_probe.py /fixture/cert.pem /fixture/key.pem
+          docker run --rm --network none --entrypoint sh home-subscriptions:local -ec \
+            'apk info -v | sort; mihomo -v; mihomo-source -v'
       - name: Publish release tag
         if: github.ref_type == 'tag' && github.event_name == 'push'
         env:
@@ -45,4 +51,16 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag home-subscriptions:local "$image"
-          docker push "$image"
+          tested=$(docker image inspect home-subscriptions:local --format '{{.Id}}')
+          test "$(docker image inspect home-subscriptions:local --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          manifest=$(docker buildx imagetools inspect --raw "$image" 2>"$RUNNER_TEMP/registry-error") || {
+            grep -Eiq 'manifest unknown|: not found$' "$RUNNER_TEMP/registry-error" || {
+              cat "$RUNNER_TEMP/registry-error" >&2; exit 1;
+            }
+            docker push --platform linux/amd64 "$image"
+            manifest=$(docker buildx imagetools inspect --raw "$image")
+          }
+          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
+          printf 'Commit: `%s`\n\nImage: `%s@%s`\n\nPlatform: `linux/amd64`\n\nTested config: `%s`\n' \
+            "$GITHUB_SHA" "${image%:*}" "$digest" "$tested" >> "$GITHUB_STEP_SUMMARY"

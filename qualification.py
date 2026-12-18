@@ -1,5 +1,6 @@
 """Combine fresh path health, independently observed exits, and native AI unlock."""
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,6 +19,7 @@ class Observation:
     exit_country: str | None = None
     exit_ip: str | None = None
     exit_checks: dict[str, str] | None = None
+    native_name: str | None = None
 
 
 def stability_deadlines(rounds, now, health_urls):
@@ -67,6 +69,7 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
     """
     latest = {}
     hints = region_hints or {}
+    aliases = Counter(identities.values())
     for item in observations:
         if (item.metric not in (*BUSINESS, "health", "exit") or
                 item.result not in {"success", "failed", "unknown"} or
@@ -74,7 +77,11 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
             raise ValueError("Invalid verified observation")
         if item.result == "unknown" and item.metric != "exit":
             continue
-        key = (item.identity, item.metric)
+        if item.native_name is not None and (
+                item.metric not in BUSINESS or (item.native_name in identities
+                                                and identities[item.native_name] != item.identity)):
+            raise ValueError("Native qualification does not match this source node")
+        key = (item.identity, item.metric, item.native_name)
         previous = latest.get(key)
         order = (item.round_started, item.observed_at)
         if previous and order == (previous.round_started, previous.observed_at) and item != previous:
@@ -85,7 +92,7 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
     ordinary, fresh = {}, {}
     ai = {business: {} for business in BUSINESS}
     for name, identity in identities.items():
-        health = latest.get((identity, "health"))
+        health = latest.get((identity, "health", None))
         if not health or health.result != "success":
             continue
         normal = health.observed_at + 12 * HOUR
@@ -95,13 +102,15 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
         if now >= normal or (current_round is not None and health.round_started != current_round):
             continue
         fresh[name] = normal
-        exit_evidence = latest.get((identity, "exit"))
+        exit_evidence = latest.get((identity, "exit", None))
         if exit_evidence and exit_evidence.round_started != health.round_started:
             # Do not use an earlier observation as authoritative in the current cycle.
             exit_evidence = None
         effective_country, _ = exit_region(exit_evidence, hints.get(name))
         for business, country in BUSINESS.items():
-            item = latest.get((identity, business))
+            item = latest.get((identity, business, name))
+            if item is None and aliases[identity] == 1:
+                item = latest.get((identity, business, None))
             if not item or item.result != "success":
                 continue
             if name in pokemon_names:

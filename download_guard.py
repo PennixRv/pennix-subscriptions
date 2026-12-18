@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import sys
+from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
@@ -17,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import yaml
 
 from publisher import (DOWNLOAD_ADMISSION, DOWNLOAD_DYNAMIC, DOWNLOAD_FENCE, DOWNLOAD_MAX_ADMISSION,
-                       DOWNLOAD_MAX_BODY, DOWNLOAD_PROFILES, UPDATE_HOURS, digest_text, epoch_ms,
+                       DOWNLOAD_MAX_BODY, DOWNLOAD_PROFILES, DOWNLOAD_PROOF_HEADER, UPDATE_HOURS, digest_text, epoch_ms,
                        explicit_paths, guarded_at, parse_guarded_payload, snapshot_stamp)
 
 HOME = Path("/publisher-state")
@@ -69,7 +70,7 @@ def publisher_holds_lock(home):
         return False
 
 
-def admission(home, identities, *, require_confirmed=False):
+def admission(home, identities, *, identity=None, proof=None):
     path = home / DOWNLOAD_ADMISSION
     # The receipt is atomically replaced. Keep the identity of this specific inode.
     with path.open("rb") as source:
@@ -86,12 +87,16 @@ def admission(home, identities, *, require_confirmed=False):
         raise Unavailable
     release = read_json(home / "guarded-release.json", DOWNLOAD_MAX_ADMISSION)
     if (release["round"], release["batch"]) != (data["round"], data["batch"]):
-        if require_confirmed or not publisher_holds_lock(home):
+        if proof is None or not publisher_holds_lock(home):
             raise Unavailable
-        # Only the writer can open the provisional window for the public readback.
         pending = read_json(home / "pending-release.json", 4 * DOWNLOAD_MAX_BODY)
-        if pending.get("in_flight") or pending.get("admission_round") != data["round"]:
+        authorization = pending["download_proof"]
+        if (pending.get("in_flight") or pending.get("admission_round") != data["round"]
+                or epoch_ms() >= authorization["expires"]
+                or not compare_digest(digest_text(proof), authorization["shares"][identity])):
             raise Unavailable
+    elif proof is not None:
+        raise Unavailable
     return key, profiles
 
 
@@ -166,10 +171,12 @@ def fetch(method, path, headers):
         connection.close()
 
 
-def download(home, identities, method, uri, headers):
+def download(home, identities, method, uri, headers, *, proof=None):
     token, client = query(uri)
     identity = digest_text(token)
     if identity not in identities:
+        if proof is not None:
+            raise Unavailable
         # Only canonical, unambiguously unmanaged links can take the existing native route.
         args = {"token": token}
         if client:
@@ -177,27 +184,29 @@ def download(home, identities, method, uri, headers):
         return 307, {"Location": "/c/?" + urlencode(args)}, b""
     if client not in ("mihomo", "clash"):
         return 400, {}, b""
-    generation, profiles = admission(home, identities)
+    if proof is not None and (method != "GET" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", proof)):
+        raise Unavailable
+    generation, profiles = admission(home, identities, identity=identity, proof=proof)
     projection(profiles[identity], epoch_ms())
     target = "/c/?" + urlencode({"token": token, "client": client})
     status, meta, payload = fetch(method, target, headers)
     if status != 200:
         return (status if status in {401, 403, 404, 429} else 503), {}, b""
-    after, profiles = admission(home, identities)
+    after, profiles = admission(home, identities, identity=identity, proof=proof)
     if generation != after:
         raise Unavailable
     expected = projection(profiles[identity], epoch_ms())
     if method == "GET":
         verify_payload(payload, expected, profiles[identity]["static"])
         # Parsing was bounded but can cross the last evidence deadline.
-        after, profiles = admission(home, identities)
+        after, profiles = admission(home, identities, identity=identity, proof=proof)
         if generation != after or expected != projection(profiles[identity], epoch_ms()):
             raise Unavailable
     return 200, meta, payload
 
 
 def remaining_window(home, identities, now, lead):
-    _, profiles = admission(home, identities, require_confirmed=True)
+    _, profiles = admission(home, identities)
     stop = []
     for profile in profiles.values():
         wire = profile["wire"]
@@ -255,7 +264,11 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {}, b"")
             return
         try:
-            self.respond(*download(HOME, self.server.identities, self.command, self.path, headers))
+            proofs = self.headers.get_all(DOWNLOAD_PROOF_HEADER, [])
+            if len(proofs) > 1:
+                raise Unavailable
+            self.respond(*download(HOME, self.server.identities, self.command, self.path, headers,
+                                   proof=proofs[0] if proofs else None))
         except NON_DELIVERY:
             self.respond(503, {}, b"")
 
@@ -337,7 +350,11 @@ def main():
     BACKEND = str(backend)
     if sys.argv[1:] == ["--check-pause"]:
         with (HOME / ".publish.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Download guard: publication_lock_busy")
+                return 1
             state, minutes = remaining_window(HOME, identities, epoch_ms(), lead)
         print(f"Download guard: {state}; remaining_minutes={minutes}")
         return 0 if state == "ready" else 1

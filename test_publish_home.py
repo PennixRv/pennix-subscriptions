@@ -37,8 +37,12 @@ def rule_bundle():
 
 
 def candidate(preferred=None, telegram=()):
-    return publisher.candidate(rule_bundle(), [NODE, OTHER], preferred or {}, telegram,
-                               "home.test", "https://geo.home.test")
+    bundle = rule_bundle()
+    bundle["rules"] = [f"DOMAIN,fixture-{i}.test,{name}" for i, name in enumerate(sorted(publisher.LEGACY_AI))] + [
+        f"DOMAIN,telegram.test,{publisher.LEGACY_TELEGRAM}", "RULE-SET,fixture,DIRECT",
+        f"MATCH,{publisher.LEGACY_DEFAULT}",
+    ]
+    return publisher.candidate(bundle, [NODE, OTHER], preferred or {}, telegram, "home.test", "https://geo.home.test")
 
 
 def group(profile, name):
@@ -97,9 +101,9 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(result, yaml.safe_load(js_render(raw, now, publisher.guarded_script(
                     {raw["x-home-snapshot"]: wire}))))
                 self.assertEqual(group(result, sg)["type"], "fallback")
-                self.assertEqual(group(result, f"{publisher.CHATGPT} · Dasho")["type"], "fallback")
+                self.assertEqual(group(result, "ChatGPT Dasho")["type"], "fallback")
                 self.assertEqual(group(result, publisher.DEFAULT)["proxies"],
-                                 [f"{publisher.DEFAULT} · {v}" for v in ("Dasho", "Liangxin")])
+                                 [f"{publisher.DEFAULT} {v}" for v in ("Dasho", "Liangxin")])
                 leaves = set(group(result, sg)["proxies"])
                 names = {n["name"] for n in result["proxies"]}
                 self.assertEqual(leaves, {n for n in names if n.startswith("Pokemon|")})
@@ -113,7 +117,7 @@ class ProfileTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exclusive"):
                     publisher.guarded_template(malformed, wire[2], wire[3], pokemon_policy=True)
                 self.assertEqual(group(result, publisher.TELEGRAM_GROUP)["proxies"],
-                                 [f"{publisher.DEFAULT} · {source}" for source in ("Dasho", "Liangxin")])
+                                 [f"{publisher.DEFAULT} {source}" for source in ("Dasho", "Liangxin")])
                 self.assertIn("Dasho|US|1", {n["name"] for n in result["proxies"]})
             return orders
 
@@ -159,8 +163,9 @@ class ProfileTest(unittest.TestCase):
                                           "【0x】": "Pokemon|SG|3",
                                           "[3x": "Pokemon|SG|4",
                                           "same [3.0x]": "Pokemon|SG|5",
-                                          "same 【3×】": "Pokemon|SG|5"})
-        self.assertEqual(list(rates.values()), [(1, False), None, None, None, (3, True)])
+                                          "same 【3×】": "Pokemon|SG|5",
+                                          "[fast×]": "Pokemon|SG|6"})
+        self.assertEqual(list(rates.values()), [(1, False), None, None, None, (3, True), None])
 
     def test_pokemon_admission_uses_same_receipt_strict_latency_and_exit(self):
         now = datetime(2026, 12, 17, 10, 55, tzinfo=UTC)
@@ -287,8 +292,8 @@ class ProfileTest(unittest.TestCase):
             config = publisher.guarded_at(raw, wire, now)
             self.assertEqual([node["name"] for node in config["proxies"]],
                              ["D|US*|三网|1", "D|US|2", "D|SG*|3", "D|ZZ|4", "D|US|5"])
-            self.assertEqual(group(config, "🤖 ChatGPT · D")["proxies"], ["D|US*|三网|1", "D|US|2", "D|US|5"])
-            self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
+            self.assertEqual(group(config, "ChatGPT D")["proxies"], ["D|US*|三网|1", "D|US|2", "D|US|5"])
+            self.assertEqual(group(config, "Gemini")["proxies"], ["REJECT"])
             self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
                 {raw["x-home-snapshot"]: wire}))), config)
 
@@ -307,11 +312,11 @@ class ProfileTest(unittest.TestCase):
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         self.assertEqual(group(config, publisher.DEFAULT)["proxies"],
-                         [f"{publisher.DEFAULT} · D", f"{publisher.DEFAULT} · L"])
+                         [f"{publisher.DEFAULT} D", f"{publisher.DEFAULT} L"])
         for source in ("D", "L"):
             names = [node["name"] for node in nodes if node["name"].startswith(source + "|")]
             for root in (publisher.DEFAULT, publisher.TELEGRAM_GROUP):
-                pool = group(config, f"{root} · {source}")
+                pool = group(config, f"{root} {source}")
                 self.assertEqual(pool["type"], "url-test")
                 self.assertEqual(pool["proxies"], names)
                 self.assertEqual(pool["url"], publisher.CLIENT_HEALTH_URL)
@@ -353,8 +358,8 @@ class ProfileTest(unittest.TestCase):
                         if automatic["type"] in {"fallback", "url-test"}:
                             self.assertEqual(automatic["url"], publisher.CLIENT_HEALTH_URL)
                             self.assertEqual(automatic["expected-status"], 204)
-                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} · D")["proxies"]), 12)
-                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} · L")["proxies"]), 9)
+                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} D")["proxies"]), 12)
+                    self.assertEqual(len(group(config, f"{publisher.DEFAULT} L")["proxies"]), 9)
                     self.assertFalse(any(g.get("hidden") for g in config["proxy-groups"]))
 
     def test_three_profiles_prune_expired_performance_pools_recursively(self):
@@ -379,14 +384,14 @@ class ProfileTest(unittest.TestCase):
             for stamp in (now, now + 1, now + 12 * HOUR):
                 config = publisher.guarded_at(raw, wire, stamp)
                 self.assertEqual(yaml.safe_load(js_render(raw, stamp, script)), config)
-                self.assertEqual(group(config, "🤖 Gemini")["proxies"], ["REJECT"])
+                self.assertEqual(group(config, "Gemini")["proxies"], ["REJECT"])
                 home = group(config, publisher.DEFAULT)
                 self.assertEqual(home["interval"], 120 if kind == publisher.PHONE else 60)
                 if stamp == now + 12 * HOUR:
                     self.assertEqual(config["proxies"], [])
                     self.assertEqual(home["proxies"], ["REJECT"])
                     continue
-                self.assertEqual(home["proxies"], [f"{publisher.DEFAULT} · D", f"{publisher.DEFAULT} · L"])
+                self.assertEqual(home["proxies"], [f"{publisher.DEFAULT} D", f"{publisher.DEFAULT} L"])
                 self.assertEqual(group(config, home["proxies"][0])["proxies"], ["D|ZZ|1"])
                 self.assertEqual(group(config, home["proxies"][1])["proxies"], ["L|ZZ|1", "L|ZZ|2"])
                 for name in (publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP):
@@ -395,8 +400,6 @@ class ProfileTest(unittest.TestCase):
                     self.assertEqual(len(special["proxies"]), 2 if stamp == now else 1)
                     if stamp == now:
                         pool = group(config, special["proxies"][0])
-                        if name == publisher.DOWNLOAD_GROUP:
-                            pool = group(config, pool["proxies"][0])
                         self.assertEqual(pool["proxies"], ["D|ZZ|1"])
 
     def test_all_strict_candidates_remain_independent_of_client_endpoint_proof(self):
@@ -406,22 +409,23 @@ class ProfileTest(unittest.TestCase):
         identities = [row[1] for row in explicit_paths(nodes).values()]
         state = {"outage": False, "round": now, "speed": {},
                  "health_urls": [target, "https://backup.test/check"], "client_health_controls": [target],
-                 "records": [asdict(Observation(i, m, now, now, "success"))
-                             for i in identities for m in ("health", "claude")],
+                 "records": [asdict(Observation(i, m, now, now, "success", "US",
+                                                "8.8.8.8" if m == "exit" else None))
+                             for i in identities for m in ("health", "gemini", "exit")],
                  "latencies": dict(zip(identities, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])),
                  "health_endpoints": {i: {"observed_at": now, "client_ready": [target]} for i in identities}}
         for covered in (False, True):
             state["health_endpoints"][identities[-1]]["client_ready"] = [target] if covered else []
             for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now).values():
                 config = publisher.guarded_at(raw, wire, now)
-                group_ai = group(config, "🤖 Claude")
-                automatic = group(config, "🤖 Claude · D")
+                group_ai = group(config, "Gemini")
+                automatic = group(config, "Gemini D")
                 self.assertEqual(group_ai["type"], "fallback")
-                self.assertEqual(group_ai["proxies"], ["🤖 Claude · D"])
+                self.assertEqual(group_ai["proxies"], ["Gemini D"])
                 self.assertEqual(automatic["type"], "url-test")
-                self.assertEqual(automatic["proxies"], [f"D|ZZ|{i}" for i in range(6)])
+                self.assertEqual(automatic["proxies"], [f"D|US|{i}" for i in range(6)])
                 expired = publisher.guarded_at(raw, wire, now + 12 * HOUR)
-                self.assertEqual(group(expired, "🤖 Claude")["proxies"], ["REJECT"])
+                self.assertEqual(group(expired, "Gemini")["proxies"], ["REJECT"])
 
     def test_all_profiles_enforce_ipv4_before_groups_and_bound_outage_grace(self):
         now = 20 * HOUR
@@ -575,6 +579,11 @@ class ProfileTest(unittest.TestCase):
                     before = changed
             release = publisher.HOME / "guarded-release.json"
             release.write_text(json.dumps({"sources": proof}))
+            db.execute("UPDATE airports SET node_name_blacklist='changed' WHERE id=1")
+            db.commit()
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "without a new native source commit"):
+                inputs()
+            db.execute("UPDATE airports SET node_name_blacklist=NULL WHERE id=1")
             db.execute("DELETE FROM nodes WHERE id=2")
             db.commit()
             with self.assertRaisesRegex(publisher.NativeUnlockPending, "count and inventory disagree"):
@@ -637,51 +646,51 @@ class ProfileTest(unittest.TestCase):
         identity = explicit_paths([NODE])[NODE["name"]][1]
         state = {"outage": False, "records": [
             asdict(Observation(identity, metric, now, now, "success"))
-            for metric in ("health", "claude")], "speed": {}}
+            for metric in ("health", "gemini")], "speed": {}}
         _, wire = guarded_pair(rule_bundle(), [NODE], state, "home.test", "https://geo.home.test", now)["openclash"]
         original = {"proxies": wire[0], "proxy-groups": wire[1]}
         for target, members in (
-            ("🤖 Claude", [publisher.DEFAULT]),
-            ("🤖 Claude · D", [publisher.DEFAULT]),
-            ("🤖 Claude · L", [NODE["name"]]),
+            ("Gemini", [publisher.DEFAULT]),
+            ("Gemini D", [publisher.DEFAULT]),
+            ("Gemini L", [NODE["name"]]),
         ):
             with self.subTest(target=target):
                 profile, expiries = deepcopy(original), deepcopy(wire[3])
                 group(profile, target)["proxies"] = members
-                if target == "🤖 Claude · L":
+                if target == "Gemini L":
                     expiries[target] = {NODE["name"]: now + HOUR}
                 with self.assertRaises(ValueError):
                     publisher.guarded_template(profile, wire[2], expiries)
 
-    def test_strict_source_expiry_and_six_independent_manual_groups(self):
+    def test_strict_source_expiry_and_unified_ordinary_groups(self):
         now = 6 * HOUR
         paths = explicit_paths([NODE, OTHER])
         a, b = (paths[node["name"]][1] for node in (NODE, OTHER))
         records = [Observation(i, "health", now, now, "success") for i in (a, b)]
-        records += [Observation(a, "claude", now - HOUR, now - HOUR, "success"),
-                    Observation(b, "claude", now, now, "success")]
-        manual = ("💳 支付", "🎬 媒体", "🎮 游戏", "🐟 漏网之鱼", "💬 即时通讯", "🤖 其他 AI")
+        records += [Observation(a, "gemini", now - HOUR, now - HOUR, "success", "US"),
+                    Observation(b, "gemini", now, now, "success", "US")]
+        records += [Observation(i, "exit", now, now, "success", "US", "8.8.8.8") for i in (a, b)]
+        ordinary = sorted(publisher.ORDINARY_TARGETS)
         bundle = rule_bundle()
-        bundle["rules"][-1:-1] = [f"DOMAIN,business-{i}.test,{name}" for i, name in enumerate(manual)]
+        bundle["rules"][-1:-1] = [f"DOMAIN,business-{i}.test,{name}" for i, name in enumerate(ordinary)]
+        bundle["rules"].insert(-1, f"DOMAIN,former-claude.test,{publisher.DEFAULT}")
         state = {"outage": False, "records": [asdict(o) for o in records], "speed": {}}
         for raw, wire in guarded_pair(bundle, [NODE, OTHER], state, "home.test",
                                       "https://geo.home.test", now).values():
             script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
             for stamp, expected in (
-                (now, ["🤖 Claude · D", "🤖 Claude · L"]),
-                (now + 11 * HOUR, ["🤖 Claude · L"]),
+                (now, ["Gemini D", "Gemini L"]),
+                (now + 11 * HOUR, ["Gemini L"]),
                 (now + 12 * HOUR, ["REJECT"]),
             ):
                 actual = publisher.guarded_at(raw, wire, stamp)
                 self.assertEqual(yaml.safe_load(js_render(raw, stamp, script)), actual)
-                self.assertEqual(group(actual, "🤖 Claude")["proxies"], expected)
-                for name in manual:
-                    selected = group(actual, name)
-                    self.assertEqual(selected["type"], "select")
-                    self.assertEqual(selected["proxies"],
-                                     [publisher.DEFAULT, NODE["name"], OTHER["name"]]
-                                     if stamp < now + 12 * HOUR else ["REJECT"])
-                self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
+                self.assertEqual(group(actual, "Gemini")["proxies"], expected)
+                self.assertFalse(set(ordinary + ["Claude"]) & {g["name"] for g in actual["proxy-groups"]})
+                for i in range(len(ordinary)):
+                    self.assertIn(f"DOMAIN,business-{i}.test,{publisher.DEFAULT}", actual["rules"])
+                self.assertIn(f"DOMAIN,former-claude.test,{publisher.DEFAULT}", actual["rules"])
+                self.assertEqual(group(actual, "ChatGPT")["proxies"], ["REJECT"])
 
     def test_both_profiles_use_native_unlock_with_independent_country_and_health(self):
         now = datetime(2026, 11, 27, 8, tzinfo=UTC)
@@ -711,10 +720,10 @@ class ProfileTest(unittest.TestCase):
         for raw, wire in guarded_pair(rule_bundle(), nodes, state, "home.test",
                                                  "https://geo.home.test", stamp).values():
             actual = publisher.guarded_at(raw, wire, stamp)
-            self.assertEqual(group(actual, "🤖 ChatGPT")["proxies"], ["REJECT"])
-            for name in ("🤖 Gemini", "🤖 Claude"):
-                self.assertEqual(group(actual, name)["proxies"], [f"{name} · D"])
-                self.assertEqual(group(actual, f"{name} · D")["proxies"], [NODE["name"]])
+            self.assertEqual(group(actual, "ChatGPT")["proxies"], ["REJECT"])
+            self.assertEqual(group(actual, "Gemini")["proxies"], ["Gemini D"])
+            self.assertEqual(group(actual, "Gemini D")["proxies"], [NODE["name"]])
+            self.assertNotIn("claude", {event.metric for event in events})
         members["raw-0"] = node_row(0, openai=("available", "us"), gemini=("available", "JP"))
         actual = publisher.native_ai_observations(nodes, aliases, members, now)
         self.assertTrue(any(o.metric == "openai" and o.exit_country == "US" and o.result == "success"
@@ -740,20 +749,21 @@ class ProfileTest(unittest.TestCase):
             script = publisher.guarded_script({raw["x-home-snapshot"]: wire})
             good = yaml.safe_load(js_render(raw, now, script))
             self.assertEqual(good["proxies"], [NODE])
-            self.assertEqual(group(good, f"{publisher.DEFAULT} · D")["proxies"], [NODE["name"]])
-            self.assertEqual(group(good, "🤖 ChatGPT")["proxies"], ["🤖 ChatGPT · D"])
-            self.assertEqual(group(good, "🤖 ChatGPT · D")["proxies"], [NODE["name"]])
-            self.assertEqual(group(good, "🤖 Gemini")["proxies"], ["REJECT"])
+            self.assertEqual(group(good, f"{publisher.DEFAULT} D")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "ChatGPT")["proxies"], ["ChatGPT D"])
+            self.assertEqual(group(good, "ChatGPT D")["proxies"], [NODE["name"]])
+            self.assertEqual(group(good, "Gemini")["proxies"], ["REJECT"])
             self.assertEqual(group(good, publisher.TELEGRAM_GROUP)["proxies"], [publisher.DEFAULT])
-            self.assertEqual(group(good, publisher.DOWNLOAD_GROUP)["proxies"],
-                             [f"{publisher.DOWNLOAD_GROUP} · 目标0", publisher.DEFAULT])
-            target = group(good, f"{publisher.DOWNLOAD_GROUP} · 目标0")
-            self.assertEqual(group(good, target["proxies"][0])["proxies"], [NODE["name"]])
+            download = group(good, publisher.DOWNLOAD_GROUP)
+            self.assertEqual(download["proxies"][-1], publisher.DEFAULT)
+            band = group(good, download["proxies"][0])
+            self.assertEqual(band["proxies"], [NODE["name"]])
+            self.assertTrue(band["hidden"])
             self.assertIn(download_rule, good["rules"])
             expired = yaml.safe_load(js_render(raw, now + 12 * HOUR, script))
             self.assertEqual(expired["proxies"], [])
             self.assertEqual(group(expired, publisher.DEFAULT)["proxies"], ["REJECT"])
-            self.assertEqual(group(expired, "🤖 ChatGPT")["proxies"], ["REJECT"])
+            self.assertEqual(group(expired, "ChatGPT")["proxies"], ["REJECT"])
 
     def test_download_preserves_target_band_priority_without_truncating_members(self):
         now = 6 * HOUR
@@ -774,17 +784,18 @@ class ProfileTest(unittest.TestCase):
                                             "https://geo.home.test", now)["openclash"]
         config = publisher.guarded_at(raw, wire, now)
         self.assertEqual(group(config, publisher.TELEGRAM_GROUP)["proxies"],
-                         [f"{publisher.TELEGRAM_GROUP} · D", publisher.DEFAULT])
-        self.assertEqual(group(config, f"{publisher.TELEGRAM_GROUP} · D")["proxies"],
+                         [f"{publisher.TELEGRAM_GROUP} D", publisher.DEFAULT])
+        self.assertEqual(group(config, f"{publisher.TELEGRAM_GROUP} D")["proxies"],
                          [node["name"] for node in nodes[:6]])
-        self.assertEqual(group(config, publisher.DOWNLOAD_GROUP)["proxies"],
-                         [f"{publisher.DOWNLOAD_GROUP} · 目标0",
-                          f"{publisher.DOWNLOAD_GROUP} · 目标1", publisher.DEFAULT])
-        main = group(config, f"{publisher.DOWNLOAD_GROUP} · 目标0")
+        download = group(config, publisher.DOWNLOAD_GROUP)
+        self.assertEqual(download["proxies"][-1], publisher.DEFAULT)
+        main, backup = (group(config, name) for name in download["proxies"][:2])
         self.assertEqual(group(config, main["proxies"][0])["proxies"], [node["name"] for node in nodes[:6]])
         self.assertEqual(group(config, main["proxies"][1])["proxies"], [nodes[-2]["name"]])
-        backup = group(config, f"{publisher.DOWNLOAD_GROUP} · 目标1")
-        self.assertEqual(group(config, backup["proxies"][0])["proxies"], [nodes[-1]["name"]])
+        self.assertEqual(backup["proxies"], [nodes[-1]["name"]])
+        self.assertEqual({g["name"] for g in config["proxy-groups"]
+                          if g["name"].startswith(publisher.DOWNLOAD_GROUP) and not g.get("hidden")},
+                         {publisher.DOWNLOAD_GROUP})
 
     def test_observed_region_and_source_carrier_replace_all_refs_without_changing_path(self):
         now = 6 * HOUR
@@ -793,7 +804,7 @@ class ProfileTest(unittest.TestCase):
         records = [Observation(i, "health", now, now, "success") for i in identities.values()]
         records += [Observation(identities[NODE["name"]], "exit", now, now, "success", "SG", "8.8.8.8"),
                     Observation(identities[NODE["name"]], "openai", now, now, "success", "US"),
-                    Observation(identities[NODE["name"]], "claude", now, now, "success")]
+                    Observation(identities[NODE["name"]], "gemini", now, now, "success")]
         state = {"records": [asdict(item) for item in records], "outage": False, "round": now,
                  "speed": {}, "latencies": {identities[NODE["name"]]: 0.1}}
         raw, wire = guarded_pair(rule_bundle(), nodes, state, "home.test",
@@ -805,10 +816,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(child["name"], "L|ZZ|1")
         self.assertEqual(child["dialer-proxy"], parent["name"])
         self.assertEqual(set(identities.values()), {path[1] for path in explicit_paths(config["proxies"]).values()})
-        self.assertEqual(group(config, f"{publisher.DEFAULT} · D")["proxies"], [parent["name"]])
-        self.assertEqual(group(config, f"{publisher.DEFAULT} · L")["proxies"], [child["name"]])
-        self.assertEqual(group(config, "🤖 ChatGPT")["proxies"], ["REJECT"])
-        self.assertEqual(group(config, "🤖 Claude · D")["proxies"], [parent["name"]])
+        self.assertEqual(group(config, f"{publisher.DEFAULT} D")["proxies"], [parent["name"]])
+        self.assertEqual(group(config, f"{publisher.DEFAULT} L")["proxies"], [child["name"]])
+        self.assertEqual(group(config, "ChatGPT")["proxies"], ["REJECT"])
+        self.assertEqual(group(config, "Gemini")["proxies"], ["REJECT"])
         self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
             {raw["x-home-snapshot"]: wire}))), config)
 
@@ -1026,9 +1037,9 @@ process.stdout.write(s.subMod(input, "clash"));
             "mode": lambda c: c.update(mode="global"),
             "direct preferred": lambda c: group(c, publisher.PREFERRED).update(proxies=["DIRECT"]),
             "foreign provider": lambda c: c.update({"proxy-providers": {"foreign": {"type": "http"}}}),
-            "strict AI": lambda c: group(c, next(iter(publisher.AI))).update(proxies=[publisher.DEFAULT]),
-            "telegram": lambda c: group(c, publisher.TELEGRAM_GROUP).update(proxies=[publisher.DEFAULT]),
-            "wrong fallback": lambda c: group(c, publisher.DEFAULT).update(proxies=[publisher.BASE]),
+            "strict AI": lambda c: group(c, "🤖 ChatGPT").update(proxies=[publisher.LEGACY_DEFAULT]),
+            "telegram": lambda c: group(c, publisher.LEGACY_TELEGRAM).update(proxies=[publisher.LEGACY_DEFAULT]),
+            "wrong fallback": lambda c: group(c, publisher.LEGACY_DEFAULT).update(proxies=[publisher.BASE]),
             "duplicate group": lambda c: c["proxy-groups"].append(c["proxy-groups"][-1]),
         }
         for label, alter in cases.items():
@@ -1278,6 +1289,39 @@ class ReleaseTest(unittest.TestCase):
             publisher.register_guarded_bindings("https://fixture.test", "key")
         self.assertFalse((self.home / "guarded-bindings.json").exists())
 
+    def test_confirmed_recovery_retries_ordinary_reads_without_native_writes(self):
+        state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
+        guarded = guarded_pair(rule_bundle(), [NODE, OTHER], state, "home.test", "https://geo.home.test", 1000)
+        candidate = {"batch": "rules", "round": 1000,
+                     "templates": {kind: raw for kind, (raw, _) in guarded.items()},
+                     "snapshots": {raw["x-home-snapshot"]: wire for raw, wire in guarded.values()}}
+        script = publisher.guarded_script(candidate["snapshots"])
+        for kind, target in self.targets.items():
+            publisher.template_path(target).write_text(publisher.dump_profile(candidate["templates"][kind]))
+        self.journal.write_text(json.dumps({"version": publisher.GUARDED_TRANSACTION_VERSION,
+                                            "candidate": candidate, "shares": self.shares}))
+        receipt = {"batch": "rules", "round": 1000}
+        (self.home / publisher.DOWNLOAD_ADMISSION).write_text(json.dumps(receipt))
+        (self.home / "guarded-release.json").write_text(json.dumps(receipt | {"script": publisher.digest_text(script)}))
+        opts = SimpleNamespace(verify_origin="https://fixture.test", guard_downloads=True)
+        with (patch.multiple(publisher, enabled_airports=lambda: [1, 2],
+                             read_subscription=lambda name, *a, **kw: self.shares[name],
+                             managed_script=lambda key: (1, script),
+                             download_admission=lambda *a: receipt),
+              patch.object(publisher, "api") as write,
+              patch.object(publisher, "guarded_readback", side_effect=RuntimeError("not ready")) as readback):
+            with self.assertLogs("publisher", level="ERROR"), self.assertRaisesRegex(RuntimeError, "not ready"):
+                publisher.run_guarded(opts, "key", recover=True)
+            self.assertTrue(self.journal.exists())
+            readback.reset_mock(side_effect=True)
+            publisher.run_guarded(opts, "key", recover=True)
+            self.assertEqual([call.args[1] for call in readback.call_args_list],
+                             [row["url"] for row in self.shares.values()])
+            self.assertTrue(all(call.kwargs == {"direct": True} for call in readback.call_args_list))
+            write.assert_not_called()
+        self.assertFalse(self.writes)
+        self.assertFalse(self.journal.exists())
+
     def test_recovery_after_inventory_change_rebuilds_without_replaying_old_candidate(self):
         members = {"sample": {"id": 42, "link": "fixture", "content_hash": "fresh"}}
         fresh_input = publisher.snapshot_stamp(sorted(publisher.native_inventory(members)))
@@ -1303,7 +1347,8 @@ class ReleaseTest(unittest.TestCase):
         old["inventory"] = "outdated"
         old["templates"]["openclash"]["dns"]["fake-ip-filter"].append("+.old.test")
         script_before = "fixture legacy script"
-        pending = {"version": 4, "candidate": old, "shares": self.shares, "in_flight": "openclash",
+        pending = {"version": publisher.GUARDED_TRANSACTION_VERSION, "candidate": old,
+                   "shares": self.shares, "in_flight": "openclash",
                    "script_before": publisher.digest_text(script_before),
                    "before": {kind: publisher.digest_text(publisher.template_path(name).read_text())
                               for kind, name in self.targets.items()}}
@@ -1335,10 +1380,15 @@ class ReleaseTest(unittest.TestCase):
                 return members, None, sources, [], "receipt"
             return publisher.read_native(phase, read)
 
-        with patch.multiple(publisher, SPOOL=self.stage.parent, DB=database, enabled_airports=lambda: [1, 2],
+        rules = self.home / "rule-state"
+        rules.mkdir()
+        (rules / "rules").mkdir()
+        (rules / "current").symlink_to("rules", target_is_directory=True)
+        (rules / ".publish.lock").touch()
+        with patch.multiple(publisher, SPOOL=self.stage.parent, DB=database, RULES=rules, enabled_airports=lambda: [1, 2],
                             read_subscription=lambda name, target, *a, **kw: self.shares[name],
                             managed_script=lambda key: (1, script), api=update, template=self.write,
-                            guarded_readback=lambda *args: b"fixture", rule_snapshot=lambda staging: ({}, "rules"),
+                            guarded_readback=lambda *args, **kwargs: b"fixture", rule_snapshot=lambda staging: ({}, "rules"),
                             guarded_inputs=inputs, epoch_ms=lambda: clock), patch.object(
                                 publisher, "build_preview", return_value=fresh) as build:
             opts = SimpleNamespace(verify_origin="https://fixture.test", native_unlock_job="job", probes=probes)

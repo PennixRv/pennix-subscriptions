@@ -86,12 +86,14 @@ class StabilityTest(unittest.TestCase):
             config = publisher.guarded_at(raw, wire, self.clock)
             groups = {row["name"]: row for row in config["proxy-groups"]}
             expected = 120 if kind == publisher.PHONE else 60
-            for root in (publisher.DEFAULT, publisher.APPLE_GROUP, publisher.TELEGRAM_GROUP, *publisher.AI):
+            self.assertNotIn(publisher.APPLE_GROUP, groups)
+            self.assertIn(f"DOMAIN,apple.test,{publisher.DEFAULT}", config["rules"])
+            for root in (publisher.DEFAULT, publisher.TELEGRAM_GROUP, *publisher.AI):
                 self.assertEqual(groups[root]["type"], "fallback")
                 self.assertEqual(groups[root]["interval"], expected)
-                self.assertEqual(groups[root + " · D"]["max-failed-times"], 2)
-                self.assertEqual(groups[root + " · D"]["interval"], expected)
-                self.assertEqual(groups[root + " · L"]["interval"], 600 if kind == publisher.PHONE else 300)
+                self.assertEqual(groups[root + " D"]["max-failed-times"], 2)
+                self.assertEqual(groups[root + " D"]["interval"], expected)
+                self.assertEqual(groups[root + " L"]["interval"], 600 if kind == publisher.PHONE else 300)
             self.assertNotIn("max-failed-times", groups[publisher.DOWNLOAD_GROUP])
             self.assertTrue(all(until == 16 * HOUR for until in wire[2].values()))
         publisher.verify_stability(candidate, self.args)

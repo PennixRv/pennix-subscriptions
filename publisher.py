@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
@@ -17,6 +17,7 @@ from functools import partial
 from ipaddress import ip_network
 from math import isfinite
 from pathlib import Path
+from secrets import token_urlsafe
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time_ns
@@ -56,6 +57,9 @@ PHONE = "flclash-phone"
 DOWNLOAD_PROFILES = (*ROOTS, PHONE)
 DOWNLOAD_ADMISSION = "guarded-download.json"
 DOWNLOAD_FENCE = ".guarded-download.lock"
+DOWNLOAD_PROOF_HEADER = "X-Pennix-Publication-Proof"
+DOWNLOAD_PROOF_MS = 120_000
+GUARDED_TRANSACTION_VERSION = 5
 DOWNLOAD_DYNAMIC = ("proxies", "proxy-groups")
 DOWNLOAD_MAX_BODY = 16 * 1024 * 1024
 DOWNLOAD_MAX_ADMISSION = 2 * 1024 * 1024
@@ -65,25 +69,34 @@ PC_TUN_MTU = None
 SOURCES = ("source-a", "source-b")
 POKEMON = None
 SOURCE_LABELS = {"D": "Dasho", "L": "Liangxin", "Pokemon": "Pokemon"}
-CHATGPT = "🤖 ChatGPT"
-CHATGPT_SG = f"{CHATGPT} · Pokemon"
-POKEMON_ORDER_KEY = f"{CHATGPT} · Pokemon|SG"
+CHATGPT = "ChatGPT"
+CHATGPT_SG = f"{CHATGPT} Pokemon"
+# Existing persisted order keys are not group names in the download format.
+POKEMON_ORDER_KEY = "🤖 ChatGPT · Pokemon|SG"
+CHATGPT_SOURCE_ORDER = {f"{CHATGPT} {source}": f"🤖 ChatGPT · {source}" for source in ("Dasho", "Liangxin")}
 WITHDRAWALS = "chatgpt-withdrawals.json"
 INVENTORY_CIDR = ""
 UPDATE_HOURS = 6
 GUARDED_PROTOCOL = "__managed_snapshot_only__"
 # Known original home-network renderer, before the Telegram placeholder was added.
 ORIGINAL_SCRIPT_DIGEST = "aedc1dbc77b7c1f37cfb1eb5a934b158f31c0860abeab780cc4f89a4773f5cd5"
-DEFAULT = "🛡️ 默认代理"
+DEFAULT = "默认代理"
 BASE = "家庭基础"
 PREFERRED = "家庭优选"
 MANUAL = "手动选择"
-DIRECT_GROUP = "🎯 全球直连"
-TELEGRAM_GROUP = "💬 Telegram"
-DOWNLOAD_GROUP = "📥 代理下载"
-APPLE_GROUP = "🍎 Apple"
-AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
-AI_SERVICE = {"🤖 ChatGPT": "openai", "🤖 Claude": "claude", "🤖 Gemini": "gemini"}
+DIRECT_GROUP = "全球直连"
+TELEGRAM_GROUP = "Telegram"
+DOWNLOAD_GROUP = "代理下载"
+APPLE_GROUP = "Apple"
+AI_SERVICE = {CHATGPT: "openai", "Gemini": "gemini"}
+AI = set(AI_SERVICE)
+LEGACY_DEFAULT = "🛡️ 默认代理"
+LEGACY_DIRECT = "🎯 全球直连"
+LEGACY_TELEGRAM = "💬 Telegram"
+LEGACY_AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
+ORDINARY_TARGETS = {APPLE_GROUP, "支付", "媒体", "游戏", "漏网之鱼", "即时通讯", "其他 AI"}
+BUILTIN_TARGETS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
+NUMBER_TEXT = str.maketrans("0123456789-", "零一二三四五六七八九负")
 CLIENT_HEALTH_URL = "https://cp.cloudflare.com/generate_204"
 UNMANAGED_FILTERS = ["ip_blacklist", "delay_time", "min_speed", "country_whitelist", "country_blacklist", "node_name_rule", "node_name_preprocess", "node_name_whitelist", "node_name_blacklist", "tag_whitelist", "tag_blacklist", "protocol_whitelist", "protocol_blacklist", "deduplication_rule", "max_fraud_score", "only_residential", "only_native", "residential_type", "ip_type", "quality_status", "unlock_provider", "unlock_status", "unlock_keyword", "unlock_rules"]
 
@@ -170,8 +183,13 @@ def load_configuration(path):
                               probes=validate_settings(config["probes"]) if "probes" in config else None)
 
 
-def request(url, key=None, form=None, body=None, update_hours=None, *, direct=False, limit=None):
+def request(url, key=None, form=None, body=None, update_hours=None, *, direct=False, limit=None,
+            publication_proof=None):
     headers = {"X-API-Key": key} if key else {}
+    if publication_proof is not None:
+        if not direct or urlsplit(url).scheme != "https":
+            raise ValueError("Publication proof requires direct HTTPS")
+        headers[DOWNLOAD_PROOF_HEADER] = publication_proof
     data = None
     if form is not None:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -228,8 +246,10 @@ def read_native(phase, read):
 
 def inventory_rows(db, *, allow_empty_source=False, include_pokemon=False):
     sources = (*SOURCES, POKEMON["source"]) if include_pokemon else SOURCES
+    # Dasho eligibility still uses latency when Pokemon is absent or excluded.
+    latency_column = ", n.delay_time" if POKEMON else ""
     records = db.execute(
-        f"""SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at{', n.delay_time' if include_pokemon else ''},
+        f"""SELECT n.id, n.link, n.link_name, n.link_country, n.delay_status, n.latency_check_at{latency_column},
                   n.speed, n.speed_status, n.speed_check_at,
                   n.unlock_summary, n.unlock_check_at, n.landing_ip, n.content_hash, a.name AS source
            FROM nodes n JOIN airports a ON n.source_id=a.id
@@ -241,6 +261,10 @@ def inventory_rows(db, *, allow_empty_source=False, include_pokemon=False):
     ).fetchall()
     result = {row["link_name"]: dict(row) for row in records}
     if len(result) != len(records):
+        if include_pokemon:
+            required = [row for row in records if row["source"] in SOURCES]
+            if len({row["link_name"] for row in required}) == len(required):
+                raise PokemonFieldsPending("Optional inventory contains colliding original names")
         raise RuntimeError("Native inventory contains colliding original names")
     if not allow_empty_source and {row["source"] for row in records} != set(SOURCES):
         raise RuntimeError("Native inventory is missing nodes from an enabled source")
@@ -305,10 +329,14 @@ def original_proxies(members, *, degraded=None, retain=()):
             except (RuntimeError, KeyError, TypeError, ValueError):
                 raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
             try:
-                proxies = yaml.safe_load(data)["proxies"]
-                source_proxies = {
-                    node["name"]: node for node in proxies if node["name"] in source_members
-                }
+                proxies = yaml.load(data, Loader=UniqueGuardedKeys)["proxies"]
+                source_proxies = {}
+                for node in proxies:
+                    name = node["name"]
+                    if name in source_members:
+                        if name in source_proxies:
+                            raise ValueError("Repeated original proxy name")
+                        source_proxies[name] = node
             except (KeyError, TypeError, ValueError, yaml.YAMLError):
                 raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
             if set(source_proxies) != set(source_members):
@@ -512,7 +540,7 @@ def native_unlock_batch(db, job, now, after=None, *, providers=None, count=None)
     return task, start, end
 
 
-def pokemon_inputs(db, members, now, cycle):
+def pokemon_inputs(db, members, now, cycle, previous=None):
     source, job = POKEMON["source"], POKEMON["job"]
     current = {name: row for name, row in members.items() if row["source"] == source}
     airport = db.execute(
@@ -567,8 +595,13 @@ def pokemon_inputs(db, members, now, cycle):
             or not began <= observed <= start or not began <= finished
             or (commit["trigger"] != "scheduled" and observed > finished)):
         raise NativeUnlockPending("Pokemon source commit is not current")
+    source_inputs = [airport_id, settings, sorted(native_inventory(current))]
+    source_settings = snapshot_stamp(source_inputs)
+    if (previous and previous.get("task") == commit["id"]
+            and previous.get("source_settings", source_settings) != source_settings):
+        raise NativeUnlockPending("Pokemon inputs changed without a new native source commit")
     return ((task, start.replace(microsecond=0), end),
-            {"input": snapshot_stamp([airport_id, settings, sorted(native_inventory(current)), tuple(row)]),
+            {"input": snapshot_stamp([*source_inputs, tuple(row)]), "source_settings": source_settings,
              "at": finished.isoformat(), "task": commit["id"],
              "observed": snapshot_stamp(sorted(
                  (node["id"], *(node[k] for k in ("latency_check_at", "delay_time", "delay_status",
@@ -582,8 +615,13 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
     previous = json.loads(path.read_bytes()).get("sources", {}) if path.is_file() else {}
 
     def read(db):
-        members = inventory_rows(db, allow_empty_source=True,
-                                 **({"include_pokemon": True} if POKEMON else {}))
+        try:
+            members = inventory_rows(db, allow_empty_source=True,
+                                     include_pokemon=bool(POKEMON and include_pokemon is not False))
+        except PokemonFieldsPending:
+            if include_pokemon:
+                raise
+            members = inventory_rows(db, allow_empty_source=True)
         batch = native_unlock_batch(db, job, now, after)
         _, start, _ = batch
         local = start.astimezone(timezone(timedelta(hours=8)))
@@ -629,10 +667,12 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
             observed = (stamp_time is not None and began <= stamp_time <= start
                         and (latest["trigger"] == "scheduled" or stamp_time <= ended))
             fingerprint = snapshot_stamp([airport, settings, global_settings, sorted(native_inventory(current))])
+            receipt = previous.get(source) or {}
             if complete and observed and max(cycle, now - NATIVE_MAX_AGE) <= ended:
+                if latest["id"] == receipt.get("task") and fingerprint != receipt.get("input"):
+                    raise NativeUnlockPending("Source inputs changed without a new native source commit")
                 sources[source] = {"input": fingerprint, "at": ended.isoformat(), "task": latest["id"]}
             else:
-                receipt = previous.get(source) or {}
                 verified = native_time(receipt.get("at"))
                 if (not (complete or incomplete or failed) or receipt.get("input") != fingerprint
                         or verified is None or not now - NATIVE_MAX_AGE <= verified <= ended
@@ -664,7 +704,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
             optional = None
             if include_pokemon is not False:
                 try:
-                    optional, receipt = pokemon_inputs(db, members, now, cycle)
+                    optional, receipt = pokemon_inputs(db, members, now, cycle, previous.get(source))
                 except NativeUnlockPending:
                     if include_pokemon:
                         raise
@@ -676,6 +716,10 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
         evidence = [attempts, sources, degraded, [str(item) for item in batch]]
         if POKEMON:
             evidence.append(dl_batch[source] and [str(item) for item in dl_batch[source]])
+        evidence.append(sorted(
+            (row["id"], row["unlock_check_at"], row["unlock_summary"], row["landing_ip"])
+            for row in members.values()
+        ))
         revision = snapshot_stamp(evidence)
         return members, dl_batch, sources, degraded, revision
 
@@ -740,53 +784,76 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             status = ("success" if result.get("status") == "available"
                       and (not optional or region == "SG")
                       and (not dasho_openai or region == "US") else "failed")
-            key = identity, provider
-            item = Observation(identity, provider, stamp, stamp, status, region)
+            # The measured path can be shared, but native unlock belongs to this source alias.
+            key = name, provider
+            item = Observation(identity, provider, stamp, stamp, status, region, native_name=name)
             prior = latest.get(key)
             if prior is None or stamp > prior.observed_at:
                 latest[key] = item
             elif stamp == prior.observed_at and item != prior:
-                latest[key] = Observation(identity, provider, stamp, stamp, "failed")
+                latest[key] = Observation(identity, provider, stamp, stamp, "failed", native_name=name)
     return list(latest.values())
 
 
-def groups(targets, proxies):
+def groups(targets, proxies, *, managed):
     names = [node["name"] for node in proxies]
+    default = DEFAULT if managed else LEGACY_DEFAULT
+    direct = DIRECT_GROUP if managed else LEGACY_DIRECT
+    telegram = TELEGRAM_GROUP if managed else LEGACY_TELEGRAM
+    ai = AI if managed else LEGACY_AI
     health = {"url": "https://www.gstatic.com/generate_204", "interval": 300, "lazy": False}
-    options = [DEFAULT, MANUAL]
+    options = [default, MANUAL]
     result = [
-        {"name": DEFAULT, "type": "fallback", "proxies": ["__HOME_PREFERRED_GROUP__", BASE], **health},
+        {"name": default, "type": "fallback", "proxies": ["__HOME_PREFERRED_GROUP__", BASE], **health},
         {"name": PREFERRED, "type": "url-test", "proxies": ["__HOME_PREFERRED__"], **health},
         {"name": BASE, "type": "url-test", "proxies": names or ["REJECT"], **health},
         {"name": MANUAL, "type": "select", "proxies": names or ["REJECT"]},
     ]
-    for name in sorted(targets - {DEFAULT, "DIRECT", "REJECT", "REJECT-DROP", "PASS"}):
+    for name in sorted(targets - BUILTIN_TARGETS - {default}):
         members = options
-        if name in AI:
+        if name in ai:
             members = ["REJECT"]
-        elif name == DIRECT_GROUP:
+        elif name == direct:
             members = ["DIRECT"]
-        elif name == TELEGRAM_GROUP:
-            result.append({"name": name, "type": "fallback", "proxies": ["__HOME_TELEGRAM__", DEFAULT],
+        elif name == telegram:
+            result.append({"name": name, "type": "fallback", "proxies": ["__HOME_TELEGRAM__", default],
                            **health})
             continue
         result.append({"name": name, "type": "select", "proxies": members})
     return result
 
 
+def rule_target_index(fields):
+    index = len(fields) - 1
+    while index > 1 and fields[index] in {"no-resolve", "src"}:
+        index -= 1
+    return index
+
+
 def rule_targets(rules):
     targets = set()
     for rule in rules:
         fields = rule.split(",")
-        targets.add(fields[-2] if fields[-1] in {"no-resolve", "src"} else fields[-1])
+        targets.add(fields[rule_target_index(fields)])
     return targets
 
 
-def candidate(bundle, proxies, preferred, telegram, domain, geo_origin):
+def candidate(bundle, proxies, preferred, telegram, domain, geo_origin, *, managed=False):
     rules = bundle["rules"]
+    if managed:
+        rules = []
+        for rule in bundle["rules"]:
+            fields = rule.split(",")
+            index = rule_target_index(fields)
+            if fields[index] in ORDINARY_TARGETS:
+                fields[index] = DEFAULT
+            rules.append(",".join(fields))
     targets = rule_targets(rules)
-    if not (AI | {TELEGRAM_GROUP}) <= targets:
+    strict = AI | {TELEGRAM_GROUP} if managed else LEGACY_AI | {LEGACY_TELEGRAM}
+    if not strict <= targets:
         raise ValueError("Missing protected subscription rule targets")
+    if managed and ("Claude" in targets or any(not plain_group_name(name) for name in targets - BUILTIN_TARGETS)):
+        raise ValueError("Managed rule targets require approved plain group names")
     return {
         "mode": "rule",
         "ipv6": False,
@@ -800,7 +867,7 @@ def candidate(bundle, proxies, preferred, telegram, domain, geo_origin):
         "geox-url": {kind: f"{geo_origin}/{filename}" for kind, filename in GEO.items()},
         "geodata-mode": False,
         "proxies": proxies,
-        "proxy-groups": groups(targets, proxies),
+        "proxy-groups": groups(targets, proxies, managed=managed),
         "rule-providers": bundle["rule-providers"],
         "rules": rules,
         "x-home-preferred": preferred,
@@ -844,10 +911,10 @@ def rendered_profile(template, preferred, telegram=()):
     for group in config["proxy-groups"]:
         if group["name"] == PREFERRED:
             group["proxies"] = preferred or ["REJECT"]
-        elif group["name"] == DEFAULT:
+        elif group["name"] in {DEFAULT, LEGACY_DEFAULT}:
             group["proxies"] = [PREFERRED, BASE] if preferred else [BASE]
-        elif group["name"] == TELEGRAM_GROUP and managed_telegram:
-            group["proxies"] = [*telegram, DEFAULT]
+        elif group["name"] in {TELEGRAM_GROUP, LEGACY_TELEGRAM} and managed_telegram:
+            group["proxies"] = [*telegram, DEFAULT if group["name"] == TELEGRAM_GROUP else LEGACY_DEFAULT]
     return config
 
 
@@ -855,6 +922,21 @@ def snapshot_stamp(wire):
     return "h" + hashlib.sha256(json.dumps(
         wire, ensure_ascii=True, separators=(",", ":"), sort_keys=True, allow_nan=False,
     ).encode("ascii")).hexdigest()
+
+
+def native_json_numbers(value):
+    # JavaScript serializes integral floats as integers; sign what it actually emits.
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [native_json_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: native_json_numbers(item) for key, item in value.items()}
+    return value
+
+
+def plain_group_name(name):
+    return name == name.strip() and all(part.isalpha() for part in name.split(" "))
 
 
 def guarded_template(profile, node_until, group_until, *, pokemon_policy=False):
@@ -870,24 +952,24 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False):
         raise ValueError("Conflicting proxy and group names")
     if (nodes | set(groups_by_name)) & {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"}:
         raise ValueError("Reserved proxy name")
+    if any(not plain_group_name(name) for name in groups_by_name):
+        raise ValueError("Managed proxy group names must be plain words")
     if any(name not in groups_by_name or set(expiries) - nodes or
            not set(expiries) <= set(groups_by_name[name]["proxies"])
            for name, expiries in group_until.items()):
         raise ValueError("Unexpected group eligibility entry")
-    for name in (AI | {APPLE_GROUP}) & set(groups_by_name):
+    for name in AI & set(groups_by_name):
         root = groups_by_name[name]
         members = root["proxies"]
         expiry = group_until.get(name, {})
         if root["type"] == "fallback":
-            full_names = f"{name} · Dasho" in groups_by_name
-            expected = [(f"{name} · {SOURCE_LABELS[src] if full_names else src}",
+            full_names = f"{name} Dasho" in groups_by_name
+            expected = [(f"{name} {SOURCE_LABELS[src] if full_names else src}",
                          SOURCE_LABELS[src] if full_names else src,
                          "fallback" if pokemon_policy and name == CHATGPT and src == "D" else "url-test")
                         for src in ("D", "L")]
             if full_names and name == CHATGPT and CHATGPT_SG in groups_by_name:
                 expected.insert(0, (CHATGPT_SG, "Pokemon", "fallback"))
-            if full_names and name == APPLE_GROUP and f"{name} · Pokemon|备用" in groups_by_name:
-                expected.append((f"{name} · Pokemon|备用", "Pokemon", "url-test"))
             if members != [pool for pool, _, _ in expected] or expiry:
                 raise ValueError("Strict groups require independent ordered source pools")
             for pool_name, source, kind in expected:
@@ -940,10 +1022,12 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False):
 
     raw = {**profile, "proxies": [], "proxy-groups": [
         {"name": group["name"], "type": "select",
-         "proxies": ["DIRECT"] if group["name"] == DIRECT_GROUP else ["REJECT"]}
+         "proxies": ["DIRECT"] if group["name"] == DIRECT_GROUP else ["REJECT"],
+         **({"hidden": True} if group.get("hidden") else {})}
         for group in profile["proxy-groups"]
     ]}
-    wire = [profile["proxies"], profile["proxy-groups"], node_until, group_until]
+    wire = [native_json_numbers(profile["proxies"]), native_json_numbers(profile["proxy-groups"]),
+            node_until, group_until]
     raw["x-home-snapshot"] = snapshot_stamp(wire)
     return raw, wire
 
@@ -1013,7 +1097,8 @@ def pokemon_rates(aliases):
             else:
                 marks.add(number)
         residual = re.sub(r"\[\s*[0-9]+(?:\.[0-9]+)?\s*[xX×]\s*\]", "", text)
-        if re.search(r"(?i)(?:\d\s*[x×](?![a-z])|[×]\s*\d|\[\s*[x×](?:\s*\d|\s*\])|\d\s*倍)", residual):
+        if re.search(r"(?i)(?:\d\s*[x×](?![a-z])|[×]\s*\d|\[\s*[x×](?:\s*\d|\s*\])|\d\s*倍"
+                     r"|\[[^]\n]*(?:[x×]|倍)\s*\])", residual):
             invalid.add(name)
     return {name: (None if name in invalid or len(marks) > 1 else
                    (next(iter(marks)), True) if marks else (Decimal(1), False))
@@ -1143,7 +1228,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             source, band, rate, observed = evidence
             download.append((source, band, name, min(fresh[name], observed + 48 * HOUR), rate))
     download.sort(key=lambda row: (row[0], -row[1], row[2]))
-    config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin), [])
+    config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin, managed=True), [])
     service_deadlines = {}
     test = {"url": CLIENT_HEALTH_URL, "interval": 300, "lazy": False, "expected-status": 204}
     auto_groups = []
@@ -1158,7 +1243,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         return name
 
     def chatgpt_order(pool, members):
-        order_key = POKEMON_ORDER_KEY if pool == CHATGPT_SG else pool
+        order_key = POKEMON_ORDER_KEY if pool == CHATGPT_SG else CHATGPT_SOURCE_ORDER.get(pool, pool)
         old = (preferred_order or {}).get(order_key, [])
         priority = {identity: i for i, identity in enumerate(old)}
         def stable_key(name):
@@ -1167,7 +1252,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
 
         if pool == CHATGPT_SG:
             ordered = sorted(members, key=lambda name: (rates[name][0], stable_key(name)))
-        elif pool == f"{CHATGPT} · Dasho":
+        elif pool == f"{CHATGPT} Dasho":
             ordered = sorted((name for name in members if identities[name] in priority), key=stable_key)
             remaining = set(members) - set(ordered)
             entries, exits = set(), set()
@@ -1207,7 +1292,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     def source_pools(name, members):
         pools = []
         for source in ("D", "L"):
-            pool_name = f"{name} · {SOURCE_LABELS[source] if full_names else source}"
+            pool_name = f"{name} {SOURCE_LABELS[source] if full_names else source}"
             eligible = {node: members[node] for node in ordinary
                         if node in members and node not in pokemon_paths and node.startswith(source + "|")}
             dasho_chatgpt = name == CHATGPT and full_names and source == "D"
@@ -1224,12 +1309,12 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         return pools
 
     roots = []
-    special_fallback = [f"{DEFAULT} · {SOURCE_LABELS[source]}" for source in ("D", "L")] if full_names else [DEFAULT]
+    special_fallback = [f"{DEFAULT} {SOURCE_LABELS[source]}" for source in ("D", "L")] if full_names else [DEFAULT]
     for group in config["proxy-groups"]:
         name = group["name"]
         if name in {PREFERRED, BASE, MANUAL}:
             continue
-        if name in {DEFAULT, APPLE_GROUP}:
+        if name == DEFAULT:
             pools = source_pools(name, ordinary)
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
         elif name in AI_SERVICE:
@@ -1253,14 +1338,19 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             targets = []
             # Speed bands only compare samples from the same target.
             for target in sorted({row[0] for row in download}):
-                target_name = f"{name} · 目标{target}"
+                target_name = f"{name} 目标{str(target).translate(NUMBER_TEXT)}"
                 bands = []
                 for band in sorted({row[1] for row in download if row[0] == target}, reverse=True):
                     members = {node: expiry for source, level, node, expiry, _ in download
                                if source == target and level == band}
-                    bands.append(test_pool(f"{target_name} · 档{band}", members))
-                auto_groups.append({"name": target_name, "type": "fallback", "proxies": bands, **test})
-                targets.append(target_name)
+                    bands.append(test_pool(f"{target_name} 档{str(band).translate(NUMBER_TEXT)}", members))
+                    auto_groups[-1]["hidden"] = True
+                if len(bands) == 1:
+                    targets.extend(bands)
+                else:
+                    auto_groups.append({"name": target_name, "type": "fallback", "proxies": bands, **test,
+                                        "hidden": True})
+                    targets.append(target_name)
             group = {"name": name, "type": "fallback", "proxies": [*targets, *special_fallback], **test}
         elif name != DIRECT_GROUP:
             group["proxies"] = [DEFAULT, *(n for n in ordinary if n not in pokemon_paths)]
@@ -1334,17 +1424,19 @@ def parse_guarded_payload(payload):
     return yaml.load(payload, Loader=UniqueGuardedKeys)
 
 
-def guarded_readback(origin, share, raw, wire, *, direct=False):
+def guarded_readback(origin, share, raw, wire, *, direct=False, publication_proof=None):
     started = epoch_ms()
     bounded = {"direct": True, "limit": DOWNLOAD_MAX_BODY} if direct else {}
+    if publication_proof is not None:
+        bounded["publication_proof"] = publication_proof
     payload = request(origin + share, update_hours=UPDATE_HOURS, **bounded)
     finished = epoch_ms()
     deadlines = set(wire[2].values()) | {value for entries in wire[3].values() for value in entries.values()}
     stamps = {started, *(deadline for deadline in deadlines if started < deadline <= finished)}
     document = parse_guarded_payload(payload) if direct else yaml.safe_load(payload)
-    normalize_content = snapshot_stamp if direct else lambda config: config
-    observed = normalize_content(document)
-    if finished < started or not any(observed == normalize_content(guarded_at(raw, wire, stamp)) for stamp in stamps):
+    compare = snapshot_stamp if direct else lambda config: config
+    observed = compare(document)
+    if finished < started or not any(observed == compare(guarded_at(raw, wire, stamp)) for stamp in stamps):
         raise RuntimeError("Native guarded subscription differs from verified observations")
     return payload
 
@@ -1429,7 +1521,7 @@ def verify_profile(raw, expected, started, finished):
     if "x-home-telegram" in expected:
         fields = [row.rsplit("|", 1) for row in expected["x-home-telegram"].split(",") if row]
         expiry = {name: int(until) for name, until in fields}
-        members = next((group.get("proxies") for group in groups if group.get("name") == TELEGRAM_GROUP), None)
+        members = next((group.get("proxies") for group in groups if group.get("name") == LEGACY_TELEGRAM), None)
         if not isinstance(members, list) or not members or not all(isinstance(name, str) for name in members):
             raise ValueError("Malformed native Telegram group")
         telegram = members[:-1]
@@ -1624,18 +1716,16 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
         raise RuntimeError("Existing restricted native inventory is required")
     def read_inventory():
         return snapshot(allow_empty_source=source_fields_degraded is not None,
-                        **({"include_pokemon": True} if POKEMON else {}))
+                        include_pokemon=bool(POKEMON and include_pokemon))
 
     members = read_inventory()
-    inventory = yaml.safe_load(request(API + raw_share["url"]))["proxies"] or []
+    inventory = yaml.load(request(API + raw_share["url"]), Loader=UniqueGuardedKeys)["proxies"] or []
     refreshed = read_inventory()
     if native_inventory(members) != native_inventory(refreshed):
         raise RuntimeError("Source changed during native inventory read")
     inventory_state = native_inventory(refreshed)
     if POKEMON and not include_pokemon:
-        refreshed = {name: row for name, row in refreshed.items() if row["source"] in SOURCES}
-        known_pokemon = set(members) - set(refreshed)
-        inventory = [node for node in inventory if node["name"] not in known_pokemon]
+        inventory = [node for node in inventory if node["name"] in refreshed]
     registry_path = HOME / "numbering.json"
     registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
     if POKEMON and include_pokemon:
@@ -1664,10 +1754,17 @@ class PokemonFieldsPending(NativeUnlockPending):
     pass
 
 
-def rule_snapshot(staging):
+@contextmanager
+def settled_rule_batch():
     with (RULES / ".publish.lock").open("rb") as rule_lock:
         fcntl.flock(rule_lock, fcntl.LOCK_SH)
-        rule_dir = (RULES / "current").resolve(strict=True)
+        if (RULES / "pending.json").exists():
+            raise RuntimeError("Rule publication is not settled")
+        yield (RULES / "current").resolve(strict=True)
+
+
+def rule_snapshot(staging):
+    with settled_rule_batch() as rule_dir:
         bundle = yaml.safe_load((rule_dir / "rules.yaml").read_bytes())
         manifest = json.loads((rule_dir / "manifest.json").read_bytes())
         if manifest["version"] != rule_dir.name or not set(GEO.values()) <= set(manifest["files"]):
@@ -1688,7 +1785,7 @@ def preview(args, *, native_after=None):
 
 def stability_binding(paths, sources, probes):
     return snapshot_stamp({"policy": 2, "paths": paths, "probes": probes,
-                           "sources": [[name, source["input"], source.get("chatgpt_observed")]
+                           "sources": [[name, source["input"], source.get("chatgpt_observed"), source.get("observed")]
                                        for name, source in sorted(sources.items())]})
 
 
@@ -1707,6 +1804,11 @@ def read_withdrawals():
                 raise ValueError
     except (OSError, ValueError, TypeError, KeyError):
         raise RuntimeError("ChatGPT withdrawal record missing or invalid") from None
+    release = HOME / "guarded-release.json"
+    if release.exists():
+        accepted = json.loads(release.read_bytes()).get("chatgpt_withdrawals", 0)
+        if record["revision"] < accepted:
+            raise RuntimeError("ChatGPT withdrawal record predates the confirmed release")
     return record
 
 
@@ -1885,6 +1987,9 @@ def build_preview(args, *, native_after=None):
     if len(rounds) < 3:
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
     stable = stability_deadlines(rounds, epoch_ms(), args.probes["health"])
+    if not stable:
+        preparation_path.unlink()
+        raise NativeUnlockPending("Completed preparation has no stable path; begin a fresh set of rounds")
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
@@ -1895,15 +2000,23 @@ def build_preview(args, *, native_after=None):
                                            batch=batch_receipt, exits=exits, **dasho_census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         ordering = {}
+        rejoined = {}
         extra = {}
         if POKEMON:
-            released = {identity for identity, row in withdrawals["paths"].items()
-                        if row["state"] == "released"
-                        and row["revision"] > previous_release.get("chatgpt_withdrawals", 0)}
+            previous_order = previous_release.get("chatgpt_order", {})
+            previously_ranked = {identity for sequence in previous_order.values() for identity in sequence}
+            consumed = previous_release.get("chatgpt_rejoined")
+            release_rows = {identity: row["revision"] for identity, row in withdrawals["paths"].items()
+                            if row["state"] == "released"}
+            rejoined = {identity: revision for identity, revision in release_rows.items()
+                        if ((consumed is not None and consumed.get(identity) == revision)
+                            or (consumed is None and identity in previously_ranked
+                                and revision <= previous_release.get("chatgpt_withdrawals", 0)))}
+            released = release_rows.keys() - rejoined.keys()
             order = {pool: [identity for identity in sequence if identity not in released]
-                     for pool, sequence in previous_release.get("chatgpt_order", {}).items()}
+                     for pool, sequence in previous_order.items()}
             if previous_release.get("chatgpt_policy") != 2:
-                order.pop(f"{CHATGPT} · Dasho", None)
+                order.pop(CHATGPT_SOURCE_ORDER[f"{CHATGPT} Dasho"], None)
             if not with_pokemon and POKEMON_ORDER_KEY in order:
                 ordering[POKEMON_ORDER_KEY] = order[POKEMON_ORDER_KEY]
             extra = {"full_names": True, "withdrawals": withdrawals["paths"],
@@ -1912,6 +2025,11 @@ def build_preview(args, *, native_after=None):
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
                                epoch_ms(), operators=source_operators(aliases),
                                region_hints=source_regions(aliases), stable=stable, **extra)
+        if POKEMON:
+            rejoined.update({identity: release_rows[identity]
+                             for pool, sequence in ordering.items()
+                             if pool != POKEMON_ORDER_KEY or with_pokemon
+                             for identity in sequence if identity in released})
         if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(POKEMON_ORDER_KEY):
             # Next eligible round must use new observations, not a replay of three stale passes.
             preparation_path.unlink()
@@ -1934,6 +2052,7 @@ def build_preview(args, *, native_after=None):
     }
     if POKEMON:
         candidate.update(pokemon_integration=True, pokemon_present=with_pokemon, chatgpt_policy=2,
+                         chatgpt_rejoined=rejoined,
                          chatgpt_withdrawals=withdrawals["revision"], chatgpt_order=ordering)
     candidate["stability"] = {"version": 1, "input": binding, "paths": paths,
                               "rounds": rounds, "snapshots": snapshot_stamp(snapshots)}
@@ -2040,7 +2159,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     if recover:
         data = journal.read_bytes()
         pending = json.loads(data)
-        if pending.get("version") != 4 or pending["shares"] != shares:
+        if pending.get("version") != GUARDED_TRANSACTION_VERSION or pending["shares"] != shares:
             raise RuntimeError("Pending guarded transaction has a different native identity")
         if pending.get("in_flight") and hashlib.sha256(data).hexdigest() != settled_digest:
             raise RuntimeError("Unconfirmed native write; pending guarded release retained")
@@ -2052,7 +2171,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             if (roots() != shares or managed_script(key) != (script_id, initial_script)
                     or before != verify_guarded_baseline(pending, targets, initial_script)):
                 raise RuntimeError("Native changes occurred during guarded recovery observation")
-            pending = {"version": 4, "shares": shares, "candidate": candidate, "before": before,
+            pending = {"version": GUARDED_TRANSACTION_VERSION, "shares": shares, "candidate": candidate, "before": before,
                        "script_before": digest_text(initial_script)}
     else:
         release = HOME / "guarded-release.json"
@@ -2084,7 +2203,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         candidate = json.loads(artifact.read_bytes())
         if candidate.get("entry_ipv4_policy") != 1:
             raise RuntimeError("Regenerate the guarded preview with IPv4 entry validation before publication")
-        pending = {"version": 4, "shares": shares, "candidate": candidate,
+        pending = {"version": GUARDED_TRANSACTION_VERSION, "shares": shares, "candidate": candidate,
                    "before": {kind: digest_text(template_path(target).read_text())
                               for kind, target in targets.items()},
                    "script_before": digest_text(initial_script)}
@@ -2099,6 +2218,32 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     download_guard = getattr(args, "guard_downloads", False)
     if download_guard:
         download_admission(candidate, shares)
+
+    def confirm_downloads():
+        for kind, raw in candidate["templates"].items():
+            with readback_stage("confirmed-subscription", kind):
+                guarded_readback(args.verify_origin, shares[kind]["url"], raw,
+                                 snapshots[raw["x-home-snapshot"]], direct=True)
+
+    if recover and not refresh and not pending.get("in_flight"):
+        record_path = HOME / "guarded-release.json"
+        confirmed = json.loads(record_path.read_bytes()) if record_path.exists() else {}
+        if all(confirmed.get(key) == value for key, value in {
+                "round": candidate["round"], "batch": candidate["batch"], "script": script_digest,
+        }.items()):
+            if (initial_script != script or roots() != shares or any(
+                    not template_matches(target, dump_profile(candidate["templates"][kind]))
+                    for kind, target in targets.items())):
+                raise RuntimeError("Already-confirmed release differs from its native state")
+            if download_guard:
+                admission = json.loads((HOME / DOWNLOAD_ADMISSION).read_bytes())
+                if admission != download_admission(candidate, shares):
+                    raise RuntimeError("Already-confirmed release differs from its download admission")
+                confirm_downloads()
+            (HOME / "guarded-bindings.json").unlink(missing_ok=True)
+            journal.unlink()
+            sync_directory(journal.parent)
+            return
 
     def verify_inventory(phase):
         verify_stability(candidate, args)
@@ -2148,15 +2293,21 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         write_state(journal, pending)
 
     verify_inventory("preflight-sources")
-    with (TemporaryDirectory(dir=SPOOL, prefix="run-") as temp,
+    with (TemporaryDirectory(dir=SPOOL, prefix="run-") as temp, ExitStack() as rules_fence,
           ((HOME / DOWNLOAD_FENCE).open("a") if download_guard else nullcontext()) as download_fence):
         staging = Path(temp)
         preflight(staging)
+        rule_dir = rules_fence.enter_context(settled_rule_batch())
+        if rule_dir.name != candidate["batch"]:
+            raise RuntimeError("Rule batch changed before native publication")
+        if download_guard:
+            verify_public_geo(args.geo_origin, staging)
         if managed_script(key) != (script_id, initial_script) or roots() != shares:
             raise RuntimeError("Guarded native identity changed before publication")
         verify_guarded_baseline(pending, targets, initial_script)
         pending.pop("in_flight", None)
         pending.pop("admission_round", None)
+        pending.pop("download_proof", None)
         write_state(journal, pending)
         # Fallback templates are safe without the new script; apply the shared script last.
         for kind, target in targets.items():
@@ -2197,19 +2348,26 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         if POKEMON:
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",
-                                    "chatgpt_order", "chatgpt_policy")})
+                                    "chatgpt_order", "chatgpt_policy", "chatgpt_rejoined")})
         if download_guard:
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
                 raise RuntimeError("Rule batch changed before download admission")
             admission = download_admission(candidate, shares)
             fcntl.flock(download_fence, fcntl.LOCK_EX)
             pending["admission_round"] = admission["round"]
+            proofs = {name: token_urlsafe(32) for name in admission["profiles"]}
+            pending["download_proof"] = {
+                "expires": epoch_ms() + DOWNLOAD_PROOF_MS,
+                "shares": {name: digest_text(secret) for name, secret in proofs.items()},
+            }
             write_state(journal, pending)
             write_state(HOME / DOWNLOAD_ADMISSION, admission)
             for kind, raw in candidate["templates"].items():
+                identity = next(name for name, profile in admission["profiles"].items() if profile["kind"] == kind)
                 with readback_stage("formal-subscription", kind):
                     guarded_readback(args.verify_origin, shares[kind]["url"], raw,
-                                     snapshots[raw["x-home-snapshot"]], direct=True)
+                                     snapshots[raw["x-home-snapshot"]], direct=True,
+                                     publication_proof=proofs[identity])
             verify_public_geo(args.geo_origin, staging)
             confirm_native()
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
@@ -2219,6 +2377,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         if POKEMON:
             release_record["published_at"] = datetime.now(UTC).isoformat()
         write_state(HOME / "guarded-release.json", release_record)
+        if download_guard:
+            confirm_downloads()
         (HOME / "guarded-bindings.json").unlink(missing_ok=True)
         journal.unlink()
         sync_directory(journal.parent)
