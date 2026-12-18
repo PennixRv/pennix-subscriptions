@@ -50,10 +50,10 @@ class DownloadGuardTest(unittest.TestCase):
         self.good = publisher.guarded_at(raw, self.candidate["snapshots"][raw["x-home-snapshot"]], self.now)
         self.response = (200, {"Content-Type": "text/plain"}, publisher.dump_profile(self.good).encode())
 
-    def download(self, reply=None, clock=None, method="GET", uri=None):
+    def download(self, reply=None, clock=None, method="GET", uri=None, *, proof=None):
         with (patch.object(guard, "fetch", return_value=reply or self.response),
               patch.object(guard, "epoch_ms", side_effect=clock, return_value=self.now)):
-            return guard.download(self.home, self.identities, method, uri or self.uri, {})
+            return guard.download(self.home, self.identities, method, uri or self.uri, {}, proof=proof)
 
     def test_normal_response_keeps_original_native_document_and_head_metadata(self):
         self.assertEqual(self.download(), self.response)
@@ -80,6 +80,27 @@ class DownloadGuardTest(unittest.TestCase):
             guard.verify_payload(data.replace(b"0000001.fixture.invalid", b"0000001.changed.invalid", 1),
                                  expected, digest)
 
+    def test_integral_float_round_trip_applies_only_to_dynamic_payload(self):
+        profile = deepcopy(self.good)
+        profile["keep-alive-interval"] = 50.0
+        profile["proxy-groups"][0]["tolerance"] = 50.0
+        raw, wire = publisher.guarded_template(profile, {"fixture": self.deadline}, {})
+        actual = publisher.guarded_at(raw, wire, self.now)
+        expected = {k: actual[k] for k in publisher.DOWNLOAD_DYNAMIC}
+        static = {k: v for k, v in actual.items() if k not in publisher.DOWNLOAD_DYNAMIC}
+        self.assertIs(type(expected["proxy-groups"][0]["tolerance"]), int)
+        self.assertIs(type(static["keep-alive-interval"]), float)
+        digest = publisher.snapshot_stamp(static)
+        guard.verify_payload(publisher.dump_profile(actual).encode(), expected, digest)
+        for key, value in (("static", 50), ("dynamic", 50.25), ("dynamic", True)):
+            with self.subTest(key=key, value=value), self.assertRaises(guard.Unavailable):
+                wrong = deepcopy(actual)
+                if key == "static":
+                    wrong["keep-alive-interval"] = value
+                else:
+                    wrong["proxy-groups"][0]["tolerance"] = value
+                guard.verify_payload(publisher.dump_profile(wrong).encode(), expected, digest)
+
     def test_expiry_during_download_and_after_parse_are_rejected(self):
         for clock in ([self.now, self.deadline], [self.now, self.now, self.deadline]):
             with self.assertRaises(guard.Unavailable):
@@ -99,22 +120,31 @@ class DownloadGuardTest(unittest.TestCase):
 
     def test_provisional_recovery_requires_the_dedicated_live_publication_fence(self):
         write_state(self.release, {"round": 4, "batch": "past"})
-        write_state(self.pending, {"admission_round": 5})
+        proof = "a" * 43
+        identity = publisher.digest_text(self.tokens["openclash"])
+        pending = {"admission_round": 5, "download_proof": {
+            "expires": self.now + 1, "shares": {identity: publisher.digest_text(proof)},
+        }}
+        write_state(self.pending, pending)
         with ((self.home / ".publish.lock").open("a") as unrelated,
               self.assertRaises(guard.Unavailable)):
             fcntl.flock(unrelated, fcntl.LOCK_EX)
-            self.download()
+            self.download(proof=proof)
         with self.fence.open("rb") as live:
             fcntl.flock(live, fcntl.LOCK_EX)
-            self.assertEqual(self.download()[0], 200)
+            self.assertEqual(self.download(proof=proof)[0], 200)
+            for options in ({}, {"proof": "b" * 43},
+                            {"proof": proof, "method": "HEAD"},
+                            {"proof": proof, "clock": [self.now + 1]},
+                            {"proof": proof, "uri": self.uri.replace("a" * 32, "b" * 32)}):
+                with self.subTest(options=options), self.assertRaises(guard.NON_DELIVERY):
+                    self.download(**options)
+            write_state(self.pending, pending | {"in_flight": "script"})
             with self.assertRaises(guard.Unavailable):
-                guard.admission(self.home, self.identities, require_confirmed=True)
-            write_state(self.pending, {"admission_round": 5, "in_flight": "script"})
-            with self.assertRaises(guard.Unavailable):
-                self.download()
-            write_state(self.pending, {"admission_round": 5})
+                self.download(proof=proof)
+            write_state(self.pending, pending)
         with self.assertRaises(guard.Unavailable):
-            self.download()
+            self.download(proof=proof)
         write_state(self.release, {"round": 5, "batch": "fixture"})
         self.assertEqual(self.download()[0], 200)
 
@@ -159,6 +189,7 @@ class DownloadGuardTest(unittest.TestCase):
         rules = self.home / "rules"
         (rules / "fixture").mkdir(parents=True)
         (rules / "current").symlink_to(rules / "fixture")
+        (rules / ".publish.lock").touch()
         records = {kind: templates / f"{kind}.yaml" for kind in self.shares}
         for path in records.values():
             path.write_text("mode: direct\n")
@@ -194,21 +225,28 @@ class DownloadGuardTest(unittest.TestCase):
             events.append("script")
             script = body["content"]
 
-        def readback(origin, uri, raw, wire, *, direct):
+        def readback(origin, uri, raw, wire, *, direct, publication_proof=None):
             self.assertTrue(direct)
+            with ((rules / ".publish.lock").open("rb") as competing,
+                  self.assertRaises(BlockingIOError)):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if origin == "http://sublinkpro:8000":
                 events.append("private")
                 self.assertFalse(guard.publisher_holds_lock(self.home))
             else:
                 events.append("public")
                 self.assertTrue(guard.publisher_holds_lock(self.home))
-                guard.admission(self.home, self.identities)
+                with patch.object(guard, "epoch_ms", return_value=self.now):
+                    with self.assertRaises(guard.Unavailable):
+                        guard.admission(self.home, self.identities)
+                    guard.admission(self.home, self.identities, proof=publication_proof,
+                                    identity=publisher.digest_text(guard.query(uri)[0]))
                 raise RuntimeError("Public fixture failure")
             return b"fixture"
 
         args = SimpleNamespace(guard_downloads=True, verify_origin="https://fixture.invalid",
                                geo_origin="https://geo.fixture.invalid", native_unlock_job="job", probes=probes)
-        with (patch.multiple(publisher, HOME=self.home, SPOOL=self.home, RULES=rules, PREFIX="",
+        patches = dict(HOME=self.home, SPOOL=self.home, RULES=rules, PREFIX="",
                             ROOT_DNS={kind: {} for kind in self.shares}, PC_TUN_MTU=None,
                             epoch_ms=lambda: self.now, enabled_airports=lambda: (),
                             managed_script=lambda _key: (1, script),
@@ -216,7 +254,15 @@ class DownloadGuardTest(unittest.TestCase):
                             read_subscription=lambda name, *a, **kw: self.shares[name],
                             guarded_inputs=lambda *a: ({}, (), sources, (), "unchanged"),
                             rule_snapshot=lambda _stage: ({}, "fixture"), check_core=lambda *a: None,
-                            template=template, api=api, guarded_readback=readback),
+                            template=template, api=api, guarded_readback=readback)
+        with (patch.multiple(publisher, **patches),
+              patch.object(publisher, "verify_public_geo", side_effect=RuntimeError("Geo missing")),
+              self.assertRaisesRegex(RuntimeError, "Geo missing")):
+            publisher.run_guarded(args, "key")
+        self.assertEqual(events, [])
+        self.assertFalse(self.pending.exists())
+        with (patch.multiple(publisher, **patches),
+              patch.object(publisher, "verify_public_geo"),
               self.assertRaisesRegex(RuntimeError, "Public fixture failure")):
             publisher.run_guarded(args, "key")
         self.assertEqual(events, ["template"] * 3 + ["script"] + ["private"] * 3 + ["public"])

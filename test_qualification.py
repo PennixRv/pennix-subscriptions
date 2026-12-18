@@ -9,6 +9,15 @@ def found(metric, hour, result="success", country=None, *, identity="effective-p
 
 
 class QualificationTest(unittest.TestCase):
+    def test_shared_path_health_does_not_share_native_qualification(self):
+        nodes = {"D|US|1": "effective-path", "L|US|1": "effective-path"}
+        events = [found("health", 5), found("exit", 5, country="US", ip="8.8.8.8"),
+                  Observation("effective-path", "gemini", 5 * HOUR, 5 * HOUR, "success",
+                              "US", native_name="D|US|1")]
+        ordinary, _, ai = qualified_deadlines(nodes, events, 5 * HOUR)
+        self.assertEqual(set(ordinary), nodes.keys())
+        self.assertEqual(ai["gemini"], {"D|US|1": 17 * HOUR})
+
     def test_late_results_and_path_change_cannot_revive_a_failed_node(self):
         passed = found("health", 1, offset=1)
         failed = found("health", 7, "failed", offset=1)

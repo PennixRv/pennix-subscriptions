@@ -106,6 +106,8 @@ class RuntimeTest(unittest.TestCase):
             legacy.assert_not_called()
             preview.return_value = {"outage": False, "degraded_sources": ["source-a"]}
             self.assertFalse(schedule.publish_cycle("settings", "key", True))
+            preview.return_value = {"outage": False, "pokemon_present": False}
+            self.assertEqual(schedule.publish_cycle("settings", "key", True), "verified_two_sources")
 
     def test_degraded_slot_retries_without_overriding_pending_native_write(self):
         start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
@@ -125,6 +127,20 @@ class RuntimeTest(unittest.TestCase):
             run(31, True)
             run(61, True)
             self.assertEqual(visits, [0, 31])
+
+    def test_verified_two_sources_is_terminal_for_its_slot_and_records_round(self):
+        start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / "guarded-release.json").write_text('{"round":123,"pokemon_present":false}')
+            with patch("schedule.publisher.run_guarded"):
+                schedule.attempt(start.isoformat(), home, lambda: "verified_two_sources", guarded=True, now=start)
+            with patch("schedule.publisher.run_guarded") as publish:
+                schedule.attempt(start.isoformat(), home, publish, guarded=True,
+                                 now=start + timedelta(hours=1))
+                publish.assert_not_called()
+            record = json.loads((home / ".guarded-scheduled-slot.json").read_bytes())
+            self.assertEqual((record["status"], record["round"]), ("verified_two_sources", 123))
 
     def test_waiting_for_native_census_retries_earlier_than_a_real_publication_failure(self):
         start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)

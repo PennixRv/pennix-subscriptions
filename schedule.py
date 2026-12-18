@@ -34,6 +34,8 @@ def publish_cycle(args, key, guarded, *, slot=None):
     if guarded:
         candidate = publisher.preview(args, native_after=slot.replace(minute=0)) if slot else publisher.preview(args)
         publisher.run_guarded(args, key)
+        if not (candidate["outage"] or candidate.get("degraded_sources")) and candidate.get("pokemon_present") is False:
+            return "verified_two_sources"
         return not (candidate["outage"] or candidate.get("degraded_sources"))
     else:
         publisher.run(args, key)
@@ -50,7 +52,8 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
         if marker.exists():
             prior = json.loads(marker.read_bytes())
             if (prior["slot"] > slot or (prior["slot"] == slot and
-                    (not guarded or prior["status"] == "verified" or now.isoformat() < prior["retry_after"]))):
+                    (not guarded or prior["status"] in {"verified", "verified_two_sources"}
+                     or now.isoformat() < prior["retry_after"]))):
                 return
         if (home / "pending-release.json").exists():
             # A manual recovery decides completion; do not consume another slot meanwhile.
@@ -74,7 +77,14 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
             message = str(error) if type(error) is RuntimeError else type(error).__name__
             print(f"Scheduled publication stopped: {message}", flush=True)
         else:
-            write_state(marker, {**record, "status": "degraded" if result is False else "verified"})
+            status = "degraded" if result is False else "verified"
+            if result == "verified_two_sources":
+                status = result
+            if guarded:
+                release = json.loads((home / "guarded-release.json").read_text()) if (home / "guarded-release.json").exists() else {}
+                if "round" in release:
+                    record["round"] = release["round"]
+            write_state(marker, {**record, "status": status})
 
 
 def main():

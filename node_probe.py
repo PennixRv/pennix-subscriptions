@@ -501,8 +501,11 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
             except (RuntimeError, OSError, http.client.HTTPException):
                 return name, ([Observation(identity, "health", started, epoch_ms(), "unknown")], None, {}, {})
 
+        representatives = {}
+        for name, (path, identity) in sorted(paths.items()):
+            representatives.setdefault(identity, (name, (path, identity)))
         with ThreadPoolExecutor(max_workers=settings["concurrency"]) as executor:
-            for name, (observations, latency, states, checks) in executor.map(one, sorted(paths.items())):
+            for name, (observations, latency, states, checks) in executor.map(one, representatives.values()):
                 first.extend(observations)
                 health = observations[0]
                 endpoints[health.identity] = {"observed_at": health.observed_at,

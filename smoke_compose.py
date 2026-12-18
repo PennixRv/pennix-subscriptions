@@ -65,8 +65,7 @@ with TemporaryDirectory(dir="/validation", prefix="run-") as work:
              "speed": {identity: {"observed_at": now, "payload_bytes": 4_194_304,
                                   "duration": 1.0, "valid": True, "target": i}
                        for i, identity in enumerate(identities)}}
-    targets = {*publisher.AI, publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP,
-               "💳 支付", "🎬 媒体", "🎮 游戏", "🐟 漏网之鱼", "💬 即时通讯", "🤖 其他 AI"}
+    targets = {*publisher.AI, publisher.TELEGRAM_GROUP, publisher.DOWNLOAD_GROUP, *publisher.ORDINARY_TARGETS}
     bundle = {"rule-providers": {},
               "rules": [f"DOMAIN,fixture-{i}.test,{name}" for i, name in enumerate(sorted(targets))]
                        + [f"MATCH,{publisher.DEFAULT}"]}

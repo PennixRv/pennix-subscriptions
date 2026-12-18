@@ -175,7 +175,7 @@ def run(kind, long_stream):
                  "health_endpoints": {identity: {"states": {"a": "success", "b": "success"},
                                                  "client_ready": [HEALTH]}
                                       for _, identity in paths.values()}}
-        dasho = f"{publisher.CHATGPT} · Dasho"
+        dasho = f"{publisher.CHATGPT} Dasho"
         raw, wire = publisher.guarded_pair(bundle, nodes, state, "home.test", "https://geo.invalid", now,
                                            full_names=True, rates=rates, preferred_order={
                                                publisher.POKEMON_ORDER_KEY: [paths[display[f"P{i}"]][1]
@@ -334,7 +334,7 @@ def run(kind, long_stream):
                  "pokemon-to-dasho", groups[publisher.CHATGPT_SG]["proxies"][1], dasho)
         takeover("D46", inject("D33", ["D33"]), "dasho-within", groups[dasho]["proxies"][0])
         takeover("L87", inject("D46", [label for label in peers if label.startswith("D")]),
-                 "dasho-to-liangxin", groups[dasho]["proxies"][1], f"{publisher.CHATGPT} · Liangxin")
+                 "dasho-to-liangxin", groups[dasho]["proxies"][1], f"{publisher.CHATGPT} Liangxin")
 
 
 if __name__ == "__main__":
