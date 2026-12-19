@@ -22,10 +22,10 @@ python3 smoke_compose.py
 
 ### 同一局域网内的正式 HTTPS 验真
 
-发布器与反代位于同一局域网时，可使用该版本的 `compose.ingress.yaml`，让正式订阅和四库的域名在发布容器内指向反代的 LAN 地址。先确认这个地址以原域名、端口、证书及路径提供相同站点，再在私有部署环境填写 `SUBSCRIPTION_HOST`、`RULES_HOST` 和 `PUBLISHER_INGRESS_IP`，将此文件追加到原 Compose 文件列表：
+部署目录使用一份 `docker-compose.yml` 和私有 `.env`。按示例填写网桥子网、静态地址、主机出站 IPv4 和两个 DNS 服务器；守卫后端默认使用 SublinkPro 的网桥地址。将 `SUBSCRIPTION_HOST`、`RULES_HOST` 和 `PUBLISHER_INGRESS_IP` 设为正式域名及反代的局域网地址，确认原端口、证书及路径可用。启用下载守卫时在 `.env` 设置 `COMPOSE_PROFILES=download-guard`：
 
 ```sh
-docker compose --env-file private.env -f compose.yaml -f compose.ingress.yaml config -q
+docker compose config -q
 ```
 
 不要用上述示例命令替换已经投产的环境文件和 Compose 文件列表。部署时保存完整文件列表及所用版本；恢复和重建仍使用同一列表。覆盖仅影响 `publisher` 的这两个主机名，不替换外部节点探测的 DNS，不改变 `verify_origin`／`geo_origin`、客户端分享链接、TLS 校验或反代／守卫信任边界。没有明确的内网反代地址时，继续使用不带此覆盖文件的基础部署。
