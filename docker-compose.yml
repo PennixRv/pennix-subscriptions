@@ -3,7 +3,7 @@ name: pennix-subscriptions
 services:
   sublinkpro:
     container_name: ${COMPOSE_PROJECT_NAME}-sublinkpro
-    image: zerodeng/sublink-pro:v1.3.3@sha256:ddd853c1c333639a5a5f3e07f3c4cc544e3af44cd56368e670d473fef497a9b5
+    image: zerodeng/sublink-pro:v1.3.3
     restart: unless-stopped
     ports:
       - "${SUBLINK_BIND_ADDRESS:-127.0.0.1}:${SUBLINK_PORT:-18085}:8000"
