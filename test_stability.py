@@ -48,7 +48,7 @@ class StabilityTest(unittest.TestCase):
         ))
         self.collect = self.enterContext(patch.object(publisher, "collect_round", side_effect=self.collect_round))
 
-    def collect_round(self, nodes, settings, prior, *, health_only=False):
+    def collect_round(self, nodes, settings, prior, *, health_only=False, throughput_names=None):
         return {"round": self.clock, "outage": False, "entry_counts": {},
                 "health_urls": self.urls, "health_controls": self.urls,
                 "records": [asdict(Observation(identity, "health", self.clock, self.clock, "success"))
@@ -61,6 +61,39 @@ class StabilityTest(unittest.TestCase):
                 publisher.build_preview(self.args, **kwargs)
             self.clock += STABILITY_GAP
         return publisher.build_preview(self.args, **kwargs)
+
+    def test_optional_rendering_drift_restarts_with_required_sources_only_after_integration(self):
+        pokemon = {"source": "optional", "job": "optional-census"}
+        required = (self.members, ("task",), self.sources, [], "required-revision")
+        combined = (self.members, ("task",), self.sources | {"optional": {}}, [], "combined-revision")
+        accepted = self.home / "guarded-release.json"
+        for integrated in (False, True):
+            with self.subTest(integrated=integrated):
+                accepted.write_text(json.dumps({"pokemon_integration": integrated}))
+                reads = [combined, required, required] if integrated else [combined, required]
+                with (
+                    patch.object(publisher, "POKEMON", pokemon),
+                    patch.object(publisher, "read_withdrawals", return_value={"paths": {}, "revision": 0}),
+                    patch.object(publisher, "enabled_airports", return_value=()),
+                    patch.object(publisher, "guarded_inputs", side_effect=reads),
+                    patch.object(publisher, "prepare_inventory", side_effect=[
+                        publisher.PokemonFieldsPending("optional rendering drift"),
+                        ((self.nodes, {}, (), {}), {}, publisher.native_inventory(self.members)),
+                    ]) as inventory,
+                ):
+                    if integrated:
+                        with self.assertRaises(publisher.StabilityPending):
+                            publisher.build_preview(self.args)
+                    else:
+                        with self.assertRaisesRegex(publisher.NativeUnlockPending, "First Pokemon publication"):
+                            publisher.build_preview(self.args)
+                    self.assertEqual([call.kwargs["include_pokemon"] for call in inventory.call_args_list],
+                                     [True, False])
+        self.collect.assert_called_once()
+        preparation = json.loads((self.home / "guarded-stability.json").read_bytes())
+        self.assertFalse(preparation["pokemon"])
+        self.assertEqual(len(preparation["rounds"]), 1)
+        self.assertFalse((self.home / "guarded-preview.json").exists())
 
     def test_separated_rounds_resume_without_sleep_or_repeating_complete_round(self):
         with self.assertRaises(publisher.StabilityPending) as pending:

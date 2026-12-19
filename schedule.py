@@ -33,7 +33,7 @@ def publish_cycle(args, key, guarded, *, slot=None):
         raise RuntimeError("Schedule mode does not match the verified native publication mode")
     if guarded:
         candidate = publisher.preview(args, native_after=slot.replace(minute=0)) if slot else publisher.preview(args)
-        publisher.run_guarded(args, key)
+        publisher.run_guarded(args, key, expected_candidate=candidate)
         if not (candidate["outage"] or candidate.get("degraded_sources")) and candidate.get("pokemon_present") is False:
             return "verified_two_sources"
         return not (candidate["outage"] or candidate.get("degraded_sources"))

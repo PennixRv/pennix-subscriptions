@@ -1118,6 +1118,18 @@ process.stdout.write(s.subMod(input, "clash"));
             publisher.managed_proxies([renamed], {"renamed": fresh, "two": another},
                                       {"renamed": renamed}, registry, now)
 
+    def test_only_optional_source_rendering_drift_can_enter_two_source_recovery(self):
+        original = {"name": "fixture", "type": "trojan", "server": "192.0.2.10",
+                    "port": 443, "sni": "original.test", "password": "fixture"}
+        rendered = original | {"server": "192.0.2.20", "port": 8443, "sni": "rendered.test"}
+        with patch.object(publisher, "POKEMON", {"source": "optional", "job": "census"}):
+            for source, error in (("optional", publisher.PokemonFieldsPending),
+                                  (publisher.SOURCES[0], RuntimeError)):
+                with self.subTest(source=source), self.assertRaises(error) as caught:
+                    publisher.managed_proxies([rendered], {"fixture": {"source": source}},
+                                              {"fixture": original}, {})
+                self.assertIs(type(caught.exception), error)
+
 
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
@@ -1324,6 +1336,21 @@ class ReleaseTest(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, "not a known legacy renderer")):
             publisher.register_guarded_bindings("https://fixture.test", "key")
         self.assertFalse((self.home / "guarded-bindings.json").exists())
+
+    def test_scheduled_publication_refuses_replaced_preview_before_native_writes(self):
+        script = (HERE / "home-managed.js").read_text()
+        (self.home / "shares.json").write_text(json.dumps(self.shares))
+        expected = {"round": 1000, "batch": "rules", "entry_ipv4_policy": 1}
+        (self.home / "guarded-preview.json").write_text(json.dumps(expected | {"batch": "different"}))
+        with (patch.multiple(publisher, enabled_airports=lambda: [1, 2],
+                             read_subscription=lambda name, *a, **kw: self.shares[name],
+                             managed_script=lambda key: (1, script)),
+              patch.object(publisher, "known_legacy_script", return_value=True),
+              patch.object(publisher, "api") as write,
+              self.assertRaisesRegex(RuntimeError, "preview changed before scheduled publication")):
+            publisher.run_guarded(SimpleNamespace(), "key", expected_candidate=expected)
+        write.assert_not_called()
+        self.assertFalse(self.journal.exists())
 
     def test_confirmed_recovery_retries_ordinary_reads_without_native_writes(self):
         state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
