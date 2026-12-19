@@ -102,7 +102,7 @@ class RuntimeTest(unittest.TestCase):
                 schedule.publish_cycle("settings", "key", False)
             self.assertTrue(schedule.publish_cycle("settings", "key", True))
             preview.assert_called_once_with("settings")
-            guarded.assert_called_once_with("settings", "key")
+            guarded.assert_called_once_with("settings", "key", expected_candidate={"outage": False})
             legacy.assert_not_called()
             preview.return_value = {"outage": False, "degraded_sources": ["source-a"]}
             self.assertFalse(schedule.publish_cycle("settings", "key", True))

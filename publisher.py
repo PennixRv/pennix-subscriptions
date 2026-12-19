@@ -500,6 +500,8 @@ def managed_proxies(proxies, members, originals, registry, now=None):
         source = ("D", "L")[SOURCES.index(node["source"])] if node["source"] in SOURCES else "Pokemon"
         original = originals[old_name]
         if any(key in entry and entry[key] != value for key, value in original.items()):
+            if POKEMON and node["source"] == POKEMON["source"]:
+                raise PokemonFieldsPending("Native rendering disagrees with the original Pokemon proxy")
             raise RuntimeError(f"Native rendering disagrees with the original {source} proxy")
         enriched = (committed_proxy_fields(entry, original, node, source)
                     if "clash_extra" in node else original | entry)
@@ -2192,7 +2194,8 @@ def prepare_phone(origin, key):
     print("verified protected native phone draft")
 
 
-def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False, adopt_phone=False):
+def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False, adopt_phone=False,
+                expected_candidate=None):
     """Advance guarded native targets without replaying earlier eligibility."""
     journal = HOME / "pending-release.json"
     if journal.exists() != recover:
@@ -2258,6 +2261,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         if not artifact.is_file():
             raise RuntimeError("No verified private guarded preview")
         candidate = json.loads(artifact.read_bytes())
+        if expected_candidate is not None and candidate != expected_candidate:
+            raise RuntimeError("Guarded preview changed before scheduled publication")
         if candidate.get("entry_ipv4_policy") != 1:
             raise RuntimeError("Regenerate the guarded preview with IPv4 entry validation before publication")
         pending = {"version": GUARDED_TRANSACTION_VERSION, "shares": shares, "candidate": candidate,
