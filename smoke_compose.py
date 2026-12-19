@@ -117,9 +117,15 @@ def main():
             PUBLISHER_KEY=str(root / "synthetic.key"), SUBLINK_ADMIN_PASSWORD="fixture-do-not-use",
             PUBLISHER_USER=f"{os.getuid()}:{os.getgid()}", PUBLISH_SCHEDULE_ENABLED="0",
             SUBSCRIPTIONS_IMAGE=os.environ.get("SUBSCRIPTIONS_IMAGE", "home-subscriptions:local"),
+            SUBLINK_NETWORK_SUBNET="172.31.219.0/24", SUBLINK_NETWORK_GATEWAY="172.31.219.1",
+            SUBLINK_SERVICE_IPV4="172.31.219.2", SUBLINK_PUBLISHER_IPV4="172.31.219.3",
+            SUBLINK_GUARD_IPV4="172.31.219.4", SUBLINK_HOST_EGRESS_IPV4="0.0.0.0",
+            SUBLINK_DNS_PRIMARY="1.1.1.1", SUBLINK_DNS_SECONDARY="9.9.9.9",
+            SUBSCRIPTION_HOST="subscriptions.example.org", RULES_HOST="rules.example.org",
+            PUBLISHER_INGRESS_IP="192.0.2.1",
         )
         Path(settings["PUBLISHER_KEY"]).write_text("synthetic fixture\n")
-        command = ["docker", "compose", "-f", str(base / "compose.yaml"), "-p", f"subsmoke-{uuid4().hex}"]
+        command = ["docker", "compose", "-f", str(base / "docker-compose.yml"), "-p", f"subsmoke-{uuid4().hex}"]
         env = os.environ | settings
 
         def compose(*arguments, **options):
@@ -133,18 +139,8 @@ def main():
         (state_mount,) = guard["volumes"]
         assert state_mount["target"] == "/publisher-state" and state_mount["read_only"]
         assert state_mount["source"] == settings["PUBLISHER_STATE"]
-        ingress_env = env | {
-            "SUBSCRIPTION_HOST": "subscriptions.example.org",
-            "RULES_HOST": "rules.example.org",
-            "PUBLISHER_INGRESS_IP": "192.0.2.1",
-        }
-        ingress = json.loads(subprocess.check_output(
-            [*command, "-f", str(base / "compose.ingress.yaml"), "--profile", "download-guard",
-             "config", "--format", "json"], env=ingress_env, text=True, timeout=30,
-        ))
-        hosts = ingress["services"]["publisher"].pop("extra_hosts")
+        hosts = config["services"]["publisher"]["extra_hosts"]
         assert set(hosts) == {"subscriptions.example.org=192.0.2.1", "rules.example.org=192.0.2.1"}
-        assert ingress == config
         path = Path(settings["SUBLINK_DB"]) / "sublink.db"
         with closing(sqlite3.connect(path)) as live, Path(settings["RULES_STATE"], ".publish.lock").open("w") as lock:
             live.execute("PRAGMA journal_mode=WAL")
