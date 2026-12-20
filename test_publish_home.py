@@ -1206,6 +1206,32 @@ process.stdout.write(s.subMod(input, "clash"));
             publisher.managed_proxies([renamed], {"renamed": fresh, "two": another},
                                       {"renamed": renamed}, registry, now)
 
+    def test_numbering_preserves_aliases_and_distinguishes_concurrent_fingerprints(self):
+        now = datetime(2026, 11, 27, tzinfo=UTC)
+        row = {"source": publisher.SOURCES[0], "link_country": "US", "delay_status": "success",
+               "latency_check_at": None, "clash_extra": "", "link_port": 443}
+        first = NODE | {"name": "first", "client-fingerprint": "chrome"}
+        alias = first | {"name": "alias"}
+        second = first | {"name": "second", "client-fingerprint": "firefox"}
+        registry = {"version": 2, "D": {publisher.proxy_identity(first): "D|US|17"}}
+
+        def render(entries, numbers):
+            originals = {entry["name"]: entry for entry in entries}
+            return publisher.managed_proxies(entries, dict.fromkeys(originals, row), originals, numbers, now)
+
+        proxies, _, _, aliases = render([first, alias], registry)
+        self.assertEqual(aliases, {"first": "D|US|17", "alias": "D|US|17"})
+        changed, _, _, names = render([second], registry)
+        self.assertEqual(names["second"], "D|US|17")
+        self.assertNotEqual(explicit_paths(proxies)["D|US|17"][1], explicit_paths(changed)["D|US|17"][1])
+        for order in ([first, second, alias], [second, alias, first]):
+            state = deepcopy(registry)
+            proxies, _, _, names = render(order, state)
+            self.assertEqual(names, {"first": "D|US|18", "second": "D|US|17", "alias": "D|US|18"})
+            self.assertEqual(len(proxies), 2)
+            self.assertEqual(render([first], state)[3], {"first": "D|US|18"})
+            self.assertEqual(render([second, first], state)[3], {"first": "D|US|18", "second": "D|US|17"})
+
     def test_only_optional_source_rendering_drift_can_enter_two_source_recovery(self):
         original = {"name": "fixture", "type": "trojan", "server": "192.0.2.10",
                     "port": 443, "sni": "original.test", "password": "fixture"}
