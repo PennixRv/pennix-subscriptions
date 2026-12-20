@@ -1345,15 +1345,16 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     def chatgpt_order(pool, members):
         order_key = POKEMON_ORDER_KEY if pool == CHATGPT_SG else CHATGPT_SOURCE_ORDER.get(pool, pool)
         old = (preferred_order or {}).get(order_key, [])
-        priority = {identity: i for i, identity in enumerate(old)}
+        ranked = {identity: i for i, identity in enumerate(old)}
+
         def stable_key(name):
-            return (identities[name] in released, priority.get(identities[name], len(priority)),
+            return (identities[name] in released, ranked.get(identities[name], len(ranked)),
                     int(name.rsplit("|", 1)[-1]), name)
 
         if pool == CHATGPT_SG:
             ordered = sorted(members, key=lambda name: (rates[name][0], stable_key(name)))
         elif pool == CHATGPT_DASHO or (pool == CHATGPT_LIANGXIN and priority is not None):
-            ordered = sorted((name for name in members if identities[name] in priority), key=stable_key)
+            ordered = sorted((name for name in members if identities[name] in ranked), key=stable_key)
             remaining = set(members) - set(ordered)
             entries, exits = set(), set()
 

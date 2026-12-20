@@ -204,6 +204,11 @@ class ProfileTest(unittest.TestCase):
                                    "client_ready": [health], "client_checks": {health: ("success", head)}}
         state = {"outage": False, "round": now, "records": records, "speed": {},
                  "health_endpoints": endpoints, "client_health_controls": [health]}
+        legacy_exit = {**state, "health_endpoints": {}}
+        for raw, wire in guarded_pair(rule_bundle(), [us], legacy_exit,
+                                      "home.test", "https://geo.home.test", now, full_names=True).values():
+            old_pool = group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT_LIANGXIN)
+            self.assertEqual((old_pool["type"], old_pool["proxies"]), ("url-test", ["Liangxin|US|2"]))
 
         def render(previous, expected, *, withdrawn=(), flags=None):
             priority = {}
