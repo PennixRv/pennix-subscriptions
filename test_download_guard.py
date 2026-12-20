@@ -73,6 +73,19 @@ class DownloadGuardTest(unittest.TestCase):
         status.observe(publisher.digest_text(self.tokens["openclash"]), ("old",), 0, False)
         self.assertEqual(status.state(generation, self.identities), "verified")
 
+    def test_http_health_reports_known_delivery_even_below_maintenance_threshold(self):
+        status = guard.DeliveryStatus()
+        generation, _ = guard.admission(self.home, self.identities)
+        self.download(reply=(503, {}, b""), observe_delivery=status.observe)
+        handler = object.__new__(guard.Handler)
+        handler.path = "/healthz"
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.server = SimpleNamespace(health=("renewal_due", 100), delivery=status, identities=self.identities)
+        with patch.object(guard, "HOME", self.home), patch.object(handler, "respond") as respond:
+            handler.do_GET()
+        respond.assert_called_once_with(503, {"X-Pennix-Delivery-State": "failed"}, b"")
+        self.assertEqual(status.state(generation, self.identities), "failed")
+
     def test_normal_response_keeps_original_native_document_and_head_metadata(self):
         self.assertEqual(self.download(), self.response)
         self.assertEqual(self.download(reply=(200, self.response[1], b""), method="HEAD")[0], 200)

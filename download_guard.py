@@ -264,12 +264,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz" and peer.is_loopback:
             healthy = self.server.health[0] in {"ready", "pending"}
             delivery = "unknown"
-            if healthy:
-                try:
-                    generation, _ = admission(HOME, self.server.identities)
-                    delivery = self.server.delivery.state(generation, self.server.identities)
-                except NON_DELIVERY:
-                    pass
+            try:
+                generation, _ = admission(HOME, self.server.identities)
+                delivery = self.server.delivery.state(generation, self.server.identities)
+            except NON_DELIVERY:
+                pass
             self.respond(200 if healthy else 503, {"X-Pennix-Delivery-State": delivery}, b"")
             return
         if peer != self.server.peer:
