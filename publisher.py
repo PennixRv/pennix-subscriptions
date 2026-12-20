@@ -459,8 +459,9 @@ def age_window(stamp, now):
     return None
 
 
-def proxy_identity(entry):
-    identity = {k: v for k, v in entry.items() if k not in {"name", "client-fingerprint"}}
+def proxy_identity(entry, *, variant=False):
+    ignored = {"name"} if variant else {"name", "client-fingerprint"}
+    identity = {k: v for k, v in entry.items() if k not in ignored}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -488,6 +489,41 @@ def committed_proxy_fields(entry, original, node, source):
     return bound | entry
 
 
+def allocate_numbering(groups, registry):
+    variants = registry.setdefault("variants", {})
+    previous_schema = registry.get("version", 1)
+    for source, buckets in groups.items():
+        numbered = registry.setdefault(source, {})
+        bindings = variants.setdefault(source, {})
+        secondary = (name for bucket in bindings.values() for name in bucket.values())
+        next_id = 1 + max((int(name.rsplit("|", 1)[1]) for name in (*numbered.values(), *secondary)), default=0)
+        for digest, entries in buckets.items():
+            first = min(entries)
+            region, legacy = entries[first]
+            if digest not in numbered:
+                if previous_schema == 1 and legacy in numbered:
+                    numbered[digest] = numbered.pop(legacy)
+                else:
+                    numbered[digest] = f"{source}|{region}|{next_id}"
+                    next_id += 1
+            base = numbered[digest]
+            known = bindings.setdefault(digest, {})
+            # A lone path keeps its old number across a fingerprint change.
+            # Once variants coexist, preserve their separate known numbers.
+            if len(known) <= 1 and len(entries) == 1:
+                known.clear()
+                known[first] = base
+                continue
+            if base not in known.values():
+                known[first] = base
+            for identity, (region, _) in sorted(entries.items()):
+                if identity not in known:
+                    known[identity] = f"{source}|{region}|{next_id}"
+                    next_id += 1
+    registry["version"] = 2
+    return variants
+
+
 def managed_proxies(proxies, members, originals, registry, now=None):
     if len(proxies) != len(members) or {node["name"] for node in proxies} != set(members):
         raise RuntimeError("Native inventory differs from the two registered sources")
@@ -497,7 +533,8 @@ def managed_proxies(proxies, members, originals, registry, now=None):
     telegram = []
     retained = []
     seen = {}
-    previous_schema = registry.get("version", 1)
+    groups = {}
+    prepared = []
     for entry in proxies:
         old_name = entry["name"]
         node = members[old_name]
@@ -510,17 +547,16 @@ def managed_proxies(proxies, members, originals, registry, now=None):
         enriched = (committed_proxy_fields(entry, original, node, source)
                     if "clash_extra" in node else original | entry)
         digest = proxy_identity(enriched)
-        numbered = registry.setdefault(source, {})
-        if digest not in numbered:
-            region = (node["link_country"] or "").upper()
-            region = region if re.fullmatch("[A-Z]{2}", region) else "ZZ"
-            old_digest = proxy_identity(entry)
-            if previous_schema == 1 and old_digest in numbered:
-                numbered[digest] = numbered.pop(old_digest)
-            else:
-                next_id = 1 + max((int(name.rsplit("|", 1)[1]) for name in numbered.values()), default=0)
-                numbered[digest] = f"{source}|{region}|{next_id}"
-        name = numbered[digest]
+        identity = proxy_identity(enriched, variant=True)
+        region = (node["link_country"] or "").upper()
+        region = region if re.fullmatch("[A-Z]{2}", region) else "ZZ"
+        choices = groups.setdefault(source, {}).setdefault(digest, {})
+        choice = (region, proxy_identity(entry) if registry.get("version", 1) == 1 else "")
+        choices[identity] = min(choices.get(identity, choice), choice)
+        prepared.append((old_name, node, enriched, source, digest, identity))
+    bindings = allocate_numbering(groups, registry)
+    for old_name, node, enriched, source, digest, identity in prepared:
+        name = bindings[source][digest][identity]
         rename[old_name] = name
         renamed = enriched | {"name": name}
         if name in seen:
@@ -540,7 +576,6 @@ def managed_proxies(proxies, members, originals, registry, now=None):
     for node in retained:
         if node.get("dialer-proxy") in rename:
             node["dialer-proxy"] = rename[node["dialer-proxy"]]
-    registry["version"] = 2
     return retained, preferred, [(name, until) for _, name, until in sorted(telegram)], rename
 
 
