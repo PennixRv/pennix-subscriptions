@@ -428,8 +428,8 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
                     and set(exit_check.exit_checks.values()) <= {"SG", "http_429"}
                     and "http_429" in exit_check.exit_checks.values()):
                 eligible[identity] = name, path, False, True
-            continue
-        if (set(row["states"].values()) != {"success"}
+                continue
+        if (identity not in dasho or set(row["states"].values()) != {"success"}
                 or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
             continue
         if head not in {"timeout", "success"}:
