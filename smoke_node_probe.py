@@ -10,9 +10,9 @@ import sys
 from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from time import sleep
+from time import monotonic, sleep
 
-from node_probe import DOWNLOAD_BLOCK, collect_round, explicit_paths, measure_download
+from node_probe import DOWNLOAD_BLOCK, ProbeDeadline, collect_round, explicit_paths, measure_download, response
 from qualification import Observation, qualified_deadlines
 
 PAYLOAD = b"recognizable test data\n" * 1024
@@ -90,6 +90,12 @@ class FixtureProxy(socketserver.StreamRequestHandler):
                     peers[ready].sendall(data)
 
 
+class StalledTransport(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.recv(4096)
+        sleep(0.8)
+
+
 def main(cert, key):
     os.environ["SSL_CERT_FILE"] = cert
     with ExitStack() as stack:
@@ -156,6 +162,21 @@ def main(cert, key):
                 ("headers", "response_timeout", 0)):
             result = measure_download(base + f"/timed/{mode}", None, 0.2, **timed)
             assert not result.valid and result.reason == reason and result.payload_bytes == verified, result
+        stalled = start(socketserver.ThreadingTCPServer(("127.0.0.1", 0), StalledTransport))
+        for phase, url, relay in (
+                ("CONNECT", base + "/health", stalled),
+                ("TLS", f"https://127.0.0.1:{stalled}/health", None),
+                ("body", base + "/timed/idle", None)):
+            began = monotonic()
+            try:
+                with response(url, relay, 0.2) as message:
+                    message.read()
+            except ProbeDeadline:
+                elapsed = monotonic() - began
+                assert 0.16 <= elapsed < 0.65, (phase, elapsed)
+                print(f"{phase} deadline: {elapsed:.3f}s")
+            else:
+                raise AssertionError(f"Stalled {phase} escaped the end-to-end deadline")
         print("Exact-path smoke: chained TLS, truthful cutoff, early EOF, corrupt data, byte cap and header timeout")
 
 

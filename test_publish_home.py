@@ -319,6 +319,24 @@ class ProfileTest(unittest.TestCase):
                 db.execute("ROLLBACK TO invalid")
                 db.execute("RELEASE invalid")
 
+    def test_native_non_available_statuses_are_diagnostics_not_qualifications(self):
+        now = datetime.now(UTC).replace(microsecond=0)
+        observed = (now - timedelta(minutes=2)).isoformat()
+        node = NODE | {"name": "Pokemon|SG|1"}
+        receipt = {"pokemon": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
+        for status in ("unknown", "error", "partial", "restricted"):
+            with self.subTest(status=status), patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                diagnostic = {}
+                results = publisher.native_ai_observations([node], {"p": node["name"]}, {"p": {
+                    "source": "pokemon", "unlock_check_at": observed, "latency_check_at": observed,
+                    "delay_time": 499, "delay_status": "success", "landing_ip": "8.8.8.8",
+                    "unlock_summary": json.dumps({"providers": [
+                        {"provider": "openai", "status": status, "region": "SG"},
+                    ]}),
+                }}, now, batch=receipt, diagnostics=diagnostic)
+                self.assertEqual(results, [])
+                self.assertEqual(diagnostic, {"pokemon": {"openai": {status: 1}}})
+
     def test_source_operator_hints_are_positive_explicit_and_canonical(self):
         for original, hint in {
             "香港 [移动]": "移动",
@@ -1006,12 +1024,15 @@ process.stdout.write(s.subMod(input, "clash"));
                 patch.object(publisher, "source_tunnel", side_effect=lambda _: nullcontext(10000)) as tunnel,
                 patch.object(publisher, "download_source", return_value=fixture) as download,
             ):
-                self.assertEqual(publisher.original_proxies(members)["example"]["udp"], True)
+                updates = {}
+                self.assertEqual(publisher.original_proxies(members, updates=updates)["example"]["udp"], True)
                 tunnel.assert_called_once_with(link)
                 download.assert_called_once_with(url, "clash.meta", headers, 10000)
+                cache = home / "source-fields-source-a.json"
+                self.assertFalse(cache.exists())
+                publisher.write_state(cache, updates[cache])
                 publisher.original_proxies(members)
                 self.assertEqual(download.call_count, 1)
-                cache = home / "source-fields-source-a.json"
                 prior_cache = cache.read_bytes()
                 with closing(sqlite3.connect(db)) as conn, conn:
                     conn.execute("UPDATE airports SET last_run_time='second'")
@@ -1034,8 +1055,8 @@ process.stdout.write(s.subMod(input, "clash"));
                     json.dumps(sorted(publisher.native_inventory(members)), ensure_ascii=False).encode()
                 ).hexdigest(), "proxies": {"example": {"name": "example", "udp": True}}}
                 cache.write_text(json.dumps(legacy))
-                with self.assertLogs(level="WARNING"):
-                    self.assertTrue(publisher.original_proxies(members)["example"]["udp"])
+                with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
+                    publisher.original_proxies(members)
                 self.assertEqual(json.loads(cache.read_text()), legacy)
                 download.side_effect = ValueError("invalid source response")
                 with self.assertRaisesRegex(RuntimeError, "^Cannot verify original proxy fields for source-a$"):
@@ -1243,6 +1264,43 @@ process.stdout.write(s.subMod(input, "clash"));
                     publisher.managed_proxies([rendered], {"fixture": {"source": source}},
                                               {"fixture": original}, {})
                 self.assertIs(type(caught.exception), error)
+                missing = {key: value for key, value in original.items() if key != "sni"}
+                committed = {"source": source, "clash_extra": "", "link_port": 443}
+                with self.subTest(source=source, missing=True), self.assertRaises(error) as caught:
+                    publisher.managed_proxies([missing], {"fixture": committed}, {"fixture": original}, {})
+                self.assertIs(type(caught.exception), error)
+
+    def test_optional_field_mismatch_does_not_poison_same_native_generation(self):
+        source = "pokemon"
+        original = {"name": "fixture", "type": "trojan", "server": "192.0.2.10",
+                    "port": 443, "sni": "original.test", "password": "fixture"}
+        members = {"fixture": {"id": 1, "link": "fixture", "content_hash": "generation",
+                               "source": source, "link_port": 443, "clash_extra": "sni: original.test",
+                               "link_country": "SG", "latency_check_at": None}}
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            template = home / "raw.yaml"
+            template.touch()
+            path = home / f"source-fields-{source}.json"
+            render = yaml.safe_dump({"proxies": [original]})
+            stale = yaml.safe_dump({"proxies": [original | {"sni": "stale.test"}]})
+            with (
+                patch.multiple(publisher, HOME=home, POKEMON={"source": source}),
+                patch.object(publisher, "read_subscription", return_value={"url": "/fixture"}),
+                patch.object(publisher, "template_path", return_value=template),
+                patch.object(publisher, "snapshot", return_value=members),
+                patch.object(publisher, "request", return_value=render),
+                patch.object(publisher, "original_source_settings",
+                             return_value=("https://fixture.test", "", "[]", False, "", False, "now")),
+                patch.object(publisher, "download_source", side_effect=[stale, render]) as download,
+            ):
+                with self.assertRaises(publisher.PokemonFieldsPending):
+                    publisher.prepare_inventory((), source_fields_degraded=[])
+                self.assertFalse(path.exists())
+                publisher.prepare_inventory((), source_fields_degraded=[])
+                self.assertTrue(json.loads(path.read_text())["verified"])
+                publisher.prepare_inventory((), source_fields_degraded=[])
+                self.assertEqual(download.call_count, 2)
 
 
 class ReleaseTest(unittest.TestCase):

@@ -11,7 +11,7 @@ from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
-from threading import BoundedSemaphore, Event, Thread, Timer
+from threading import BoundedSemaphore, Event, Lock, Thread, Timer
 from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -171,7 +171,7 @@ def fetch(method, path, headers):
         connection.close()
 
 
-def download(home, identities, method, uri, headers, *, proof=None):
+def download(home, identities, method, uri, headers, *, proof=None, observe_delivery=None):
     token, client = query(uri)
     identity = digest_text(token)
     if identity not in identities:
@@ -186,23 +186,50 @@ def download(home, identities, method, uri, headers, *, proof=None):
         return 400, {}, b""
     if proof is not None and (method != "GET" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", proof)):
         raise Unavailable
+    started = monotonic()
     generation, profiles = admission(home, identities, identity=identity, proof=proof)
-    projection(profiles[identity], epoch_ms())
     target = "/c/?" + urlencode({"token": token, "client": client})
-    status, meta, payload = fetch(method, target, headers)
-    if status != 200:
-        return (status if status in {401, 403, 404, 429} else 503), {}, b""
-    after, profiles = admission(home, identities, identity=identity, proof=proof)
-    if generation != after:
-        raise Unavailable
-    expected = projection(profiles[identity], epoch_ms())
-    if method == "GET":
-        verify_payload(payload, expected, profiles[identity]["static"])
-        # Parsing was bounded but can cross the last evidence deadline.
+    success = False
+    try:
+        projection(profiles[identity], epoch_ms())
+        status, meta, payload = fetch(method, target, headers)
+        if status != 200:
+            return (status if status in {401, 403, 404, 429} else 503), {}, b""
         after, profiles = admission(home, identities, identity=identity, proof=proof)
-        if generation != after or expected != projection(profiles[identity], epoch_ms()):
+        if generation != after:
             raise Unavailable
-    return 200, meta, payload
+        expected = projection(profiles[identity], epoch_ms())
+        if method == "GET":
+            verify_payload(payload, expected, profiles[identity]["static"])
+            # Parsing was bounded but can cross the last evidence deadline.
+            after, profiles = admission(home, identities, identity=identity, proof=proof)
+            if generation != after or expected != projection(profiles[identity], epoch_ms()):
+                raise Unavailable
+        success = True
+        return 200, meta, payload
+    finally:
+        if observe_delivery is not None and method == "GET" and proof is None:
+            observe_delivery(identity, generation, started, success)
+
+
+class DeliveryStatus:
+    def __init__(self):
+        self.lock = Lock()
+        self.observations = {}
+
+    def observe(self, identity, generation, started, success):
+        with self.lock:
+            previous = self.observations.get(identity)
+            if previous is None or started >= previous[1]:
+                self.observations[identity] = generation, started, success
+
+    def state(self, generation, identities):
+        with self.lock:
+            results = [success for identity, (key, _, success) in self.observations.items()
+                       if key == generation and identity in identities]
+        if False in results:
+            return "failed"
+        return "verified" if len(results) == len(identities) else "unknown"
 
 
 def remaining_window(home, identities, now, lead):
@@ -236,7 +263,13 @@ class Handler(BaseHTTPRequestHandler):
         peer = ip_address(self.client_address[0])
         if self.path == "/healthz" and peer.is_loopback:
             healthy = self.server.health[0] in {"ready", "pending"}
-            self.respond(200 if healthy else 503, {}, b"")
+            delivery = "unknown"
+            try:
+                generation, _ = admission(HOME, self.server.identities)
+                delivery = self.server.delivery.state(generation, self.server.identities)
+            except NON_DELIVERY:
+                pass
+            self.respond(200 if healthy else 503, {"X-Pennix-Delivery-State": delivery}, b"")
             return
         if peer != self.server.peer:
             self.respond(403, {}, b"")
@@ -268,7 +301,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(proofs) > 1:
                 raise Unavailable
             self.respond(*download(HOME, self.server.identities, self.command, self.path, headers,
-                                   proof=proofs[0] if proofs else None))
+                                   proof=proofs[0] if proofs else None,
+                                   observe_delivery=self.server.delivery.observe))
         except NON_DELIVERY:
             self.respond(503, {}, b"")
 
@@ -364,6 +398,7 @@ def main():
     with Server(("0.0.0.0", PORT), Handler) as server:
         server.peer, server.identities, server.lead = peer, identities, lead
         server.health = ("initializing", 0)
+        server.delivery = DeliveryStatus()
         watcher = Thread(target=observe, args=(server, stop), daemon=True)
         watcher.start()
         try:

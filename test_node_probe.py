@@ -6,8 +6,13 @@ import subprocess
 import sys
 import unittest
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import source_fetch
 from node_probe import (
     DOWNLOAD_BLOCK,
     ExitProbe,
@@ -45,6 +50,20 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_address_resolution_timeout_waits_for_worker_exit(self):
+        with TemporaryDirectory() as temporary:
+            worker = Path(temporary) / "resolver"
+            pid = worker.with_suffix(".pid")
+            worker.write_text(f"#!/bin/sh\necho $$ > '{pid}'\nexec sleep 10\n")
+            worker.chmod(0o700)
+            started = monotonic()
+            with (patch.object(source_fetch, "sys", SimpleNamespace(executable=str(worker))),
+                  self.assertRaises(TimeoutError)):
+                source_fetch.resolve("fixture.test", 443, socket.AF_UNSPEC, started + 0.3)
+            self.assertLess(monotonic() - started, 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid.read_text()), 0)
+
     def test_exit_reflectors_distinguish_country_consensus_from_ip_consensus(self):
         targets = {"trace": "https://trace.test", "json": "https://geo.test"}
         trace = b"ip=8.8.8.8\nloc=US\ncolo=SIN\n"
@@ -99,13 +118,13 @@ class ProbeTest(unittest.TestCase):
             ({ipv4: socket.gaierror(socket.EAI_AGAIN, "temporary failure"), ipv6: [object()]}, "unconfirmed_dns"),
             ({ipv4: socket.gaierror(socket.EAI_NONAME, "no address"), ipv6: []}, "unconfirmed_dns"),
         ):
-            def resolve(host, port, family, kind, answers=answers):
+            def resolve(host, port, family, deadline, answers=answers):
                 value = answers[family]
                 if isinstance(value, Exception):
                     raise value
                 return value
 
-            with self.subTest(expected=expected), patch("node_probe.net.getaddrinfo", side_effect=resolve):
+            with self.subTest(expected=expected), patch("node_probe.resolve", side_effect=resolve):
                 self.assertEqual(domain_entry("dns.test"), expected)
         with patch("node_probe.address_available", side_effect=[False, True, True]):
             self.assertEqual(domain_entry("dns.test"), "unconfirmed_dns")
@@ -121,7 +140,7 @@ class ProbeTest(unittest.TestCase):
         states = {"dual.test": "ipv4_candidate", "v6.test": "ipv6_only_dns",
                   "temporary.test": "unconfirmed_dns"}
         paths = explicit_paths(nodes)
-        with patch("node_probe.domain_entry", side_effect=states.__getitem__) as resolve:
+        with patch("node_probe.domain_entry", side_effect=lambda host, _: states[host]) as resolve:
             eligible, counts = ipv4_probe_paths(paths, 2)
         self.assertEqual(set(eligible), {"main", "child", "unconfirmed", "mapped"})
         self.assertEqual(counts["ipv6_only_dns"], 1)
@@ -140,11 +159,11 @@ class ProbeTest(unittest.TestCase):
                     "records": [{"identity": ident, "metric": "health", "observed_at": now - HOUR}
                                 for _, ident in paths.values()]}
         dns = {"only6.test": "ipv6_only_dns", "transient.test": "unconfirmed_dns"}
-        with (patch("node_probe.domain_entry", side_effect=dns.__getitem__),
+        with (patch("node_probe.domain_entry", side_effect=lambda host, _: dns[host]),
               patch("node_probe.epoch_ms", return_value=now),
               patch("node_probe.controlled_targets", return_value=[]),
               patch("node_probe.collect_node") as collect):
-            record = collect_round(proxies, {"health": ["a", "b"], "concurrency": 1}, previous)
+            record = collect_round(proxies, {"health": ["a", "b"], "concurrency": 1, "timeout": 3}, previous)
         self.assertTrue(record["outage"])
         collect.assert_not_called()
         self.assertEqual(verified_ipv4_proxies(proxies, record["ipv4_verified"], now), [maybe])
@@ -268,6 +287,27 @@ class ProbeTest(unittest.TestCase):
         speed.assert_not_called()
         self.assertIn("exit", settings)
         self.assertIn("speed", settings)
+
+    def test_fixed_client_target_is_measured_when_direct_head_is_unavailable(self):
+        node = NODE | {"server": "192.0.2.10"}
+        target = "https://fixed.test/check"
+        settings = {"health": ["a", "b"], "concurrency": 1, "timeout": 3}
+        for answer in (("success", 0.1), ("http_403", None)):
+            with (
+                self.subTest(answer=answer),
+                patch("node_probe.controlled_targets", return_value=settings["health"]),
+                patch("node_probe.client_health_passes", side_effect=lambda url, *_: url != target),
+                patch("node_probe.core_tunnel", return_value=nullcontext(8111)),
+                patch("node_probe.health_probe", return_value=("success", ("a", 0.1),
+                                                               {"a": "success", "b": "success"})),
+                patch("node_probe.client_health", return_value=answer) as probe,
+            ):
+                result = collect_round([node], settings, {}, client_target=target)
+                probe.assert_any_call(target, 8111, 3)
+                self.assertEqual(result["client_head_control"], {"before": False, "after": False})
+                row = next(iter(result["health_endpoints"].values()))
+                self.assertEqual(row["client_checks"][target], answer)
+                self.assertEqual(target in row["client_ready"], answer[0] == "success")
 
     def test_dasho_retry_keeps_controls_and_does_not_overturn_explicit_failure(self):
         target = "a"

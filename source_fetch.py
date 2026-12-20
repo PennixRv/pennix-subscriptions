@@ -3,13 +3,111 @@ import http.client
 import json
 import socket
 import subprocess
-from contextlib import contextmanager
+import sys
+from contextlib import ExitStack, contextmanager, suppress
+from os import dup
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 MAX_SOURCE_BYTES = 10 * 1024 * 1024
+
+
+def resolve(host, port, family, deadline):
+    """Bound system resolution without leaving an uncancellable resolver thread."""
+    with suppress(socket.gaierror):
+        return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Address resolution deadline")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", """import json, socket, sys
+host, port, family = json.load(sys.stdin)
+try:
+    print(json.dumps([None, socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)]))
+except socket.gaierror as error:
+    print(json.dumps([error.errno, []]))
+"""],
+            input=json.dumps([host, port, family]), text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=remaining,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Address resolution deadline") from None
+    except subprocess.CalledProcessError:
+        raise OSError("Address resolution worker failed") from None
+    errno, addresses = json.loads(result.stdout)
+    if errno is not None:
+        raise socket.gaierror(errno, "Address resolution failed")
+    return addresses
+
+
+@contextmanager
+def interrupt_at(transport, deadline, expired):
+    fired = Event()
+
+    def interrupt():
+        fired.set()
+        with suppress(OSError):
+            transport.shutdown(socket.SHUT_RDWR)
+
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise expired()
+    timer = Timer(remaining, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        try:
+            yield
+        except (OSError, http.client.HTTPException) as exc:
+            if fired.is_set():
+                raise expired() from exc
+            raise
+    finally:
+        timer.cancel()
+        timer.join()
+    if fired.is_set():
+        raise expired()
+
+
+def bound_connection(connection, stack, deadline, expired=TimeoutError):
+    """Start the socket deadline before CONNECT and TLS, keeping the hostname for TLS."""
+    def connect(address, timeout, source_address):
+        try:
+            addresses = resolve(*address, socket.AF_UNSPEC, deadline)
+        except TimeoutError as exc:
+            raise expired() from exc
+        last = OSError("No usable address")
+        for family, kind, protocol, _, target in addresses:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise expired() from last
+            transport = socket.socket(family, kind, protocol)
+            try:
+                transport.settimeout(min(remaining, timeout))
+                if source_address:
+                    transport.bind(source_address)
+                transport.connect(tuple(target))
+            except OSError as exc:
+                transport.close()
+                last = exc
+                continue
+            try:
+                duplicate = stack.enter_context(socket.socket(fileno=dup(transport.fileno())))
+                stack.enter_context(interrupt_at(duplicate, deadline, expired))
+            except BaseException:
+                transport.close()
+                raise
+            return transport
+        if isinstance(last, TimeoutError) or monotonic() >= deadline:
+            raise expired() from last
+        raise last
+
+    connection._create_connection = connect
+    return connection
 
 
 def owns_listener(pid, port):
@@ -86,7 +184,9 @@ def download_source(url, user_agent, custom_headers, port=None):
     path = (target.path or "/") + (f"?{target.query}" if target.query else "")
     connection = (http.client.HTTPSConnection("127.0.0.1", port, timeout=20) if port is not None
                   else http.client.HTTPSConnection(target.hostname, target.port, timeout=20))
-    try:
+    with ExitStack() as stack:
+        stack.callback(connection.close)
+        bound_connection(connection, stack, monotonic() + 20)
         if port is not None:
             connection.set_tunnel(target.hostname, target.port or 443)
         connection.putrequest("GET", path, skip_host=True)
@@ -107,5 +207,3 @@ def download_source(url, user_agent, custom_headers, port=None):
             if len(data) > MAX_SOURCE_BYTES:
                 raise ValueError("Source payload exceeded limit")
             return data
-    finally:
-        connection.close()
