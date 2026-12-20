@@ -42,7 +42,8 @@ def publish_cycle(args, key, guarded, *, slot=None):
         return True
 
 
-def attempt(slot, home, publish, *, guarded=False, now=None):
+def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
+    clock = clock or (lambda: now)
     marker = home / (".guarded-scheduled-slot.json" if guarded else ".scheduled-slot.json")
     with (home / ".publish.lock").open("a") as lock:
         try:
@@ -69,10 +70,13 @@ def attempt(slot, home, publish, *, guarded=False, now=None):
             write_state(marker, {**record, "status": "waiting_stability", "retry_after": retry})
             print(f"Scheduled publication waiting for stability until {retry}", flush=True)
         except publisher.NativeUnlockPending as error:
-            write_state(marker, {**record, "status": "waiting_native",
-                                 "retry_after": (now + timedelta(minutes=5)).isoformat()})
+            if guarded:
+                record["retry_after"] = (clock() + timedelta(minutes=5)).isoformat()
+            write_state(marker, {**record, "status": "waiting_native"})
             print(f"Scheduled publication waiting: {error}", flush=True)
         except Exception as error:  # noqa: BLE001 - record failed slot and redact external errors
+            if guarded:
+                record["retry_after"] = (clock() + timedelta(minutes=30)).isoformat()
             write_state(marker, {**record, "status": "failed"})
             message = str(error) if type(error) is RuntimeError else type(error).__name__
             print(f"Scheduled publication stopped: {message}", flush=True)
@@ -113,7 +117,8 @@ def main():
     while not stop.is_set():
         now = datetime.now(ZONE)
         slot = due_slot(now, guarded=guarded)
-        attempt(slot.isoformat(), publisher.HOME, lambda slot=slot: publish(slot), guarded=guarded, now=now)
+        attempt(slot.isoformat(), publisher.HOME, lambda slot=slot: publish(slot), guarded=guarded, now=now,
+                clock=lambda: datetime.now(ZONE))
         stop.wait(10)
 
 

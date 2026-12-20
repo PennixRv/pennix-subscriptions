@@ -48,7 +48,8 @@ class StabilityTest(unittest.TestCase):
         ))
         self.collect = self.enterContext(patch.object(publisher, "collect_round", side_effect=self.collect_round))
 
-    def collect_round(self, nodes, settings, prior, *, health_only=False, throughput_names=None):
+    def collect_round(self, nodes, settings, prior, *, health_only=False, throughput_names=None,
+                      client_target=None, dasho_retry=None, liangxin_retry=None):
         return {"round": self.clock, "outage": False, "entry_counts": {},
                 "health_urls": self.urls, "health_controls": self.urls,
                 "records": [asdict(Observation(identity, "health", self.clock, self.clock, "success"))
@@ -92,8 +93,68 @@ class StabilityTest(unittest.TestCase):
         self.collect.assert_called_once()
         preparation = json.loads((self.home / "guarded-stability.json").read_bytes())
         self.assertFalse(preparation["pokemon"])
+        self.assertEqual(preparation["optional_source"], "unverified_retained_fields")
         self.assertEqual(len(preparation["rounds"]), 1)
         self.assertFalse((self.home / "guarded-preview.json").exists())
+
+    def test_released_path_consumed_only_when_qualified_and_keeps_order_next_round(self):
+        self.nodes.extend(self.nodes[0] | {"name": f"D|{index}", "port": 450 + index} for index in (2, 3))
+        self.paths = {name: row[1] for name, row in explicit_paths(self.nodes).items()}
+        returned, middle, alternate = (self.paths[f"D|{index}"] for index in (1, 2, 3))
+        key = publisher.CHATGPT_SOURCE_ORDER[publisher.CHATGPT_DASHO]
+        ready = {middle}
+        target = publisher.CLIENT_HEALTH_URL
+        for source in self.sources.values():
+            source["chatgpt_full_census"] = True
+        receipt = dict.fromkeys(self.sources, ("task",))
+
+        def collect(*args, **kwargs):
+            record = self.collect_round(*args, **kwargs)
+            for index, identity in enumerate((returned, middle, alternate), 1):
+                record["records"].append(asdict(Observation(identity, "exit", self.clock, self.clock,
+                                                         "success", "US", f"192.0.2.{100 + index}")))
+            record["health_endpoints"] = {identity: {
+                "states": dict.fromkeys(self.urls, "success"), "client_ready": [target],
+                "client_checks": {target: ("success", .1)},
+            } for identity in ready}
+            return record
+
+        def native(*args, **kwargs):
+            return [Observation(identity, "openai", self.clock, self.clock, "success", "US",
+                                native_name=name) for name, identity in self.paths.items() if identity in ready]
+
+        def confirm(release):
+            publisher.write_state(self.home / "guarded-release.json", release)
+            self.clock += STABILITY_GAP
+
+        self.collect.side_effect = collect
+        with patch.multiple(
+            publisher, POKEMON={"source": "optional"}, enabled_airports=lambda **kwargs: (),
+            guarded_inputs=lambda *a, **kw: (self.members, receipt, self.sources, [], "generation"),
+            native_ai_observations=native,
+        ):
+            publisher.change_withdrawals("init")
+            confirm({"pokemon_integration": True, "chatgpt_policy": publisher.CHATGPT_POLICY,
+                     "chatgpt_order": {key: [returned, middle]},
+                     "chatgpt_priority": publisher.chatgpt_source_priority({}, {})})
+            publisher.change_withdrawals("withdraw", returned, "fixture withdrawal")
+            publisher.change_withdrawals("release", returned, "fixture recovered")
+            excluded = self.prepare()
+            self.assertNotIn(returned, excluded["chatgpt_rejoined"])
+            self.assertEqual(excluded["chatgpt_order"][key], [middle])
+            confirm(excluded)
+            ready.update((returned, alternate))
+            first = self.prepare()
+            self.assertEqual(first["chatgpt_rejoined"], {returned: 2})
+            self.assertEqual(first["chatgpt_order"][key], [middle, alternate, returned])
+            confirm(first)
+            second = self.prepare()
+            self.assertEqual(second["chatgpt_rejoined"], first["chatgpt_rejoined"])
+            self.assertEqual(second["chatgpt_order"][key], first["chatgpt_order"][key])
+            confirm(second)
+            publisher.change_withdrawals("withdraw", returned, "fixture withdrawn again")
+            publisher.change_withdrawals("release", returned, "fixture recovered again")
+            self.assertEqual(self.prepare()["chatgpt_rejoined"], {returned: 4})
 
     def test_separated_rounds_resume_without_sleep_or_repeating_complete_round(self):
         with self.assertRaises(publisher.StabilityPending) as pending:

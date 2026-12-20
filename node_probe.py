@@ -8,19 +8,18 @@ import socket as net
 import ssl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 from math import frexp
 from os import dup
-from socket import SHUT_RDWR, socket
+from socket import socket
 from statistics import median
-from threading import Event, Timer
 from time import monotonic, sleep, time_ns
 from urllib.parse import urlsplit
 
 from qualification import HOUR, Observation
-from source_fetch import core_tunnel
+from source_fetch import bound_connection, core_tunnel, interrupt_at, resolve
 
 RESERVED = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
 DOWNLOAD_BLOCK = 64 * 1024
@@ -76,35 +75,38 @@ def server_ip(server):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def address_available(host, family):
+def address_available(host, family, deadline):
     try:
-        return bool(net.getaddrinfo(host, None, family, net.SOCK_STREAM))
+        return bool(resolve(host, None, family, deadline))
     except net.gaierror as exc:
         if exc.errno in {net.EAI_NONAME, getattr(net, "EAI_NODATA", None)}:
             return False
         return None
+    except OSError:
+        return None
 
 
-def domain_entry(host):
-    ipv4 = address_available(host, net.AF_INET)
+def domain_entry(host, timeout=5):
+    deadline = monotonic() + timeout
+    ipv4 = address_available(host, net.AF_INET, deadline)
     if ipv4 is True:
         return "ipv4_candidate"
     # A temporary resolver failure, or a missing A without a positive AAAA,
     # does not prove that the entry is IPv6-only.
-    if (ipv4 is False and address_available(host, net.AF_INET6) is True
-            and address_available(host, net.AF_INET) is False):
+    if (ipv4 is False and address_available(host, net.AF_INET6, deadline) is True
+            and address_available(host, net.AF_INET, deadline) is False):
         return "ipv6_only_dns"
     return "unconfirmed_dns"
 
 
-def ipv4_probe_paths(paths, concurrency):
+def ipv4_probe_paths(paths, concurrency, timeout=5):
     """Classify the actual first hop, not the final hop or its exit IP."""
     paths = {name: (path, identity) for name, (path, identity) in paths.items()
              if isinstance(path[0].get("server"), str) and path[0]["server"]}
     hosts = sorted({path[0]["server"] for path, _ in paths.values()
                     if server_ip(path[0]["server"]) is None and path[0].get("ip-version") != "ipv6"})
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        resolutions = dict(zip(hosts, executor.map(domain_entry, hosts), strict=True))
+        resolutions = dict(zip(hosts, executor.map(lambda host: domain_entry(host, timeout), hosts), strict=True))
     eligible, counts = {}, Counter()
     for name, (path, identity) in paths.items():
         hop = path[0]
@@ -132,35 +134,6 @@ def verified_ipv4_proxies(proxies, verified, now):
 
 
 @contextmanager
-def interrupt_at(transport, deadline, expired):
-    fired = Event()
-
-    def interrupt():
-        fired.set()
-        with suppress(OSError):
-            transport.shutdown(SHUT_RDWR)
-
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise expired()
-    timer = Timer(remaining, interrupt)
-    timer.daemon = True
-    timer.start()
-    try:
-        try:
-            yield
-        except (OSError, http.client.HTTPException) as exc:
-            if fired.is_set():
-                raise expired() from exc
-            raise
-    finally:
-        timer.cancel()
-        timer.join()
-    if fired.is_set():
-        raise expired()
-
-
-@contextmanager
 def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None, method="GET"):
     address = urlsplit(url)
     if (address.scheme != "https" or not address.hostname or address.username is not None
@@ -174,22 +147,20 @@ def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds
     deadline = monotonic() + timeout
     with ExitStack() as stack:
         stack.callback(conn.close)
-        try:
+        with ExitStack() as response_budget:
+            bound_connection(conn, response_budget, deadline, ProbeDeadline)
             conn.connect()
-        except TimeoutError as exc:
-            raise ProbeDeadline() from exc
-        # http.client can close its socket reference as soon as it sees Connection: close.
-        transport = stack.enter_context(socket(fileno=dup(conn.sock.fileno())))
-        if window_seconds is not None:
-            conn.sock.settimeout(max(timeout, window_seconds + 1))
-        with interrupt_at(transport, deadline, ProbeDeadline):
+            if window_seconds is not None:
+                # The body window starts after the response header, not at connect.
+                conn.sock.settimeout(max(timeout, window_seconds + 1))
+                transport = stack.enter_context(socket(fileno=dup(conn.sock.fileno())))
             conn.request(method, path, headers={"Host": address.netloc, "Accept-Encoding": "identity",
                                                "Cache-Control": "no-cache", **(extra_headers or {})})
             received = stack.enter_context(conn.getresponse())
-        if window_seconds is None:
-            with interrupt_at(transport, deadline, ProbeDeadline):
+            if window_seconds is None:
                 yield received
-        else:
+                return
+        if window_seconds is not None:
             with interrupt_at(transport, monotonic() + window_seconds, SampleWindowEnded):
                 yield received
 
@@ -396,7 +367,8 @@ def collect_node(name, path, identity, settings, started):
         observations = [Observation(identity, "health", started, epoch_ms(), health)]
         # Ordinary GET evidence cannot establish that stock clients' HEAD probes pass.
         checks = {url: client_health(url, port, settings["timeout"]) for url in settings["client_health"]
-                  if endpoints.get(url) == "success"}
+                  if endpoints.get(url) == "success"
+                  or (url == settings.get("client_target") and health == "success")}
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"])
             observations.append(Observation(identity, "exit", started, epoch_ms(),
@@ -472,12 +444,12 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
 
 
 def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None,
-                  dasho_retry=None, liangxin_retry=()):
+                  dasho_retry=None, liangxin_retry=(), client_target=None):
     """Keep positive observations; declare negatives only with full controls."""
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
     configured = explicit_paths(proxies)
-    paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"])
+    paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"], settings["timeout"])
     started = epoch_ms()
     ended = started
     offered = {identity for _, identity in paths.values()}
@@ -499,8 +471,15 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     endpoints = {}
     before = controlled_targets(settings)
     if before:
-        client_before = [url for url in before if client_health_passes(url, None, settings["timeout"])]
-        active_settings = {**settings, "health": before, "client_health": client_before}
+        client_targets = list(before)
+        if client_target and client_target not in client_targets:
+            client_targets.append(client_target)
+        client_before = [url for url in client_targets if client_health_passes(url, None, settings["timeout"])]
+        client_checks = list(client_before)
+        if client_target and client_target not in client_checks:
+            client_checks.append(client_target)
+        active_settings = {**settings, "health": before, "client_health": client_checks,
+                           "client_target": client_target}
 
         def one(item):
             name, (path, identity) = item
@@ -528,9 +507,14 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     complete = before == after == settings["health"]
     controlled = set(before) & set(after)
     record["health_controls"] = [url for url in settings["health"] if url in controlled]
-    record["client_health_controls"] = [
-        url for url in client_before if url in controlled and client_health_passes(url, None, settings["timeout"])
-    ]
+    client_after = {url for url in client_targets if (url in controlled or url == client_target)
+                    and client_health_passes(url, None, settings["timeout"])}
+    record["client_health_controls"] = [url for url in client_before if url in client_after]
+    if client_target:
+        record["client_head_control"] = {
+            "before": client_target in client_before,
+            "after": client_target in client_after,
+        }
     record["health_endpoints"] = endpoints
     for row in endpoints.values():
         states = row["states"]

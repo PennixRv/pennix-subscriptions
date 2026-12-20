@@ -9,6 +9,7 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
@@ -24,11 +25,12 @@ from time import monotonic, sleep, time_ns
 from unicodedata import normalize
 from urllib.parse import urlencode, urlsplit
 from urllib.request import (
+    HTTPHandler,
     HTTPRedirectHandler,
+    HTTPSHandler,
     ProxyHandler,
     Request,
     build_opener,
-    urlopen,
 )
 
 import yaml
@@ -42,7 +44,7 @@ from node_probe import (
     verified_ipv4_proxies,
 )
 from qualification import HOUR, STABILITY_GAP, Observation, exit_region, qualified_deadlines, stability_deadlines
-from source_fetch import download_source, source_tunnel
+from source_fetch import bound_connection, download_source, source_tunnel
 from state import sync_directory, write_state
 from validation import GEO, check_core
 
@@ -116,7 +118,26 @@ class StabilityPending(RuntimeError):
         self.retry_after = retry_after
 
 
-MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect())
+REQUEST_BUDGET = ContextVar("request_budget")
+
+
+def request_connection(factory, host, **kwargs):
+    stack, deadline = REQUEST_BUDGET.get()
+    return bound_connection(factory(host, **kwargs), stack, deadline)
+
+
+class ManagedHTTPHandler(HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(partial(request_connection, http.client.HTTPConnection), request)
+
+
+class ManagedHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(partial(request_connection, http.client.HTTPSConnection), request, context=self._context)
+
+
+MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect(), ManagedHTTPHandler(), ManagedHTTPSHandler())
+DOWNLOAD_HTTP = build_opener(ManagedHTTPHandler(), ManagedHTTPSHandler())
 LOGGER = logging.getLogger(__name__)
 SOURCE_SETTINGS = (
     'url, user_agent, request_headers, download_with_proxy, proxy_link, skip_tls_verify, '
@@ -187,6 +208,14 @@ def load_configuration(path):
                               probes=validate_settings(config["probes"]) if "probes" in config else None)
 
 
+@contextmanager
+def open_with_budget(opener, request, *, seconds=30):
+    with ExitStack() as stack:
+        token = REQUEST_BUDGET.set((stack, monotonic() + seconds))
+        stack.callback(REQUEST_BUDGET.reset, token)
+        yield stack.enter_context(opener.open(request, timeout=30))
+
+
 def request(url, key=None, form=None, body=None, update_hours=None, *, direct=False, limit=None,
             publication_proof=None):
     headers = {"X-API-Key": key} if key else {}
@@ -201,8 +230,8 @@ def request(url, key=None, form=None, body=None, update_hours=None, *, direct=Fa
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode()
-    opener = MANAGEMENT_HTTP.open if key or direct else urlopen
-    with opener(Request(url, data, headers), timeout=30) as response:
+    opener = MANAGEMENT_HTTP if key or direct else DOWNLOAD_HTTP
+    with open_with_budget(opener, Request(url, data, headers)) as response:
         if update_hours is not None and (
             response.headers.get("profile-update-interval") != str(update_hours)
             or "subscription-userinfo" not in response.headers
@@ -290,29 +319,37 @@ def committed_field_inventory(members):
     return sorted((row["id"], row.get("link_port"), row.get("clash_extra")) for row in members.values())
 
 
-def original_proxies(members, *, degraded=None, retain=()):
+def original_source_settings(source):
+    settings = read_native("source-settings", lambda db: db.execute(
+        """SELECT url, user_agent, request_headers, download_with_proxy, proxy_link,
+                  skip_tls_verify, last_run_time FROM airports WHERE name=?""",
+        (source,),
+    ).fetchone())
+    if settings is None:
+        raise RuntimeError(f"Cannot verify original proxy fields for {source}")
+    return tuple(settings)
+
+
+def original_proxies(members, *, degraded=None, retain=(), updates=None, settings_seen=None):
     originals = {}
     for source in sorted({node["source"] for node in members.values()}):
         source_members = {name: node for name, node in members.items() if node["source"] == source}
-        settings = read_native("source-settings", lambda db: db.execute(
-            """SELECT url, user_agent, request_headers, download_with_proxy, proxy_link,
-                      skip_tls_verify, last_run_time FROM airports WHERE name=?""",
-            (source,),
-        ).fetchone())
-        if settings is None:
-            raise RuntimeError(f"Cannot verify original proxy fields for {source}")
-        settings = tuple(settings)
+        settings = original_source_settings(source)
+        if settings_seen is not None:
+            settings_seen[source] = settings
         nodes = sorted(native_inventory(source_members))
+        fields = committed_field_inventory(source_members)
 
         def revision(value):
             return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
-        cache_id = revision([settings, nodes])
-        input_id = revision([settings[:-1], nodes])
+        cache_id = revision([settings, nodes, fields])
+        input_id = revision([settings[:-1], nodes, fields])
         path = HOME / f"source-fields-{source}.json"
         cache = json.loads(path.read_bytes()) if path.exists() else {}
         cached = cache.get("proxies")
-        matches = isinstance(cached, dict) and cached.keys() == source_members.keys()
+        matches = (cache.get("verified") is True and isinstance(cached, dict)
+                   and cached.keys() == source_members.keys())
         url, user_agent, custom_headers, via_proxy, proxy_link, skip_tls_verify, _ = settings
         if skip_tls_verify or (via_proxy and not proxy_link):
             raise RuntimeError(f"Cannot verify original proxy fields for {source}")
@@ -326,10 +363,7 @@ def original_proxies(members, *, degraded=None, retain=()):
                 with (source_tunnel(proxy_link) if via_proxy else nullcontext()) as port:
                     data = download_source(url, user_agent, custom_headers, port)
             except (OSError, http.client.HTTPException):
-                # The old publisher attested the same complete native node identity, without source settings.
-                legacy = (degraded is None and "input_revision" not in cache
-                          and cache.get("revision") == revision(nodes))
-                if matches and (cache.get("input_revision") == input_id or legacy):
+                if matches and cache.get("input_revision") == input_id:
                     LOGGER.warning("Original source unavailable; using verified unchanged cached fields: %s", source)
                     if degraded is not None:
                         degraded.append(source)
@@ -351,8 +385,10 @@ def original_proxies(members, *, degraded=None, retain=()):
                 raise RuntimeError(f"Cannot verify original proxy fields for {source}") from None
             if set(source_proxies) != set(source_members):
                 raise RuntimeError(f"Original and native proxy inventories differ for {source}")
-            cache = {"revision": cache_id, "input_revision": input_id, "proxies": source_proxies}
-            write_state(path, cache)
+            cache = {"revision": cache_id, "input_revision": input_id, "proxies": source_proxies,
+                     "verified": True}
+            if updates is not None:
+                updates[path] = cache
         originals.update(cache["proxies"])
     return originals
 
@@ -465,10 +501,17 @@ def proxy_identity(entry, *, variant=False):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+class UnboundProxyField(RuntimeError):
+    pass
+
+
 def committed_proxy_fields(entry, original, node, source):
-    extra = yaml.load(node["clash_extra"], Loader=UniqueGuardedKeys) if node["clash_extra"] else {}
+    try:
+        extra = yaml.load(node["clash_extra"], Loader=UniqueGuardedKeys) if node["clash_extra"] else {}
+    except (ValueError, yaml.YAMLError):
+        raise UnboundProxyField(f"Invalid native retained fields for {source}") from None
     if not isinstance(extra, dict):
-        raise RuntimeError(f"Unexpected native retained fields for {source}")
+        raise UnboundProxyField(f"Unexpected native retained fields for {source}")
     bound = {}
     for field, value in original.items():
         if field in entry:
@@ -485,7 +528,7 @@ def committed_proxy_fields(entry, original, node, source):
             # The native link does not record this flag; the managed profile enables UDP for these protocols.
             bound[field] = True
         else:
-            raise RuntimeError(f"Original proxy field is not bound to the native commit: {source}/{field}")
+            raise UnboundProxyField(f"Original proxy field is not bound to the native commit: {source}")
     return bound | entry
 
 
@@ -544,8 +587,13 @@ def managed_proxies(proxies, members, originals, registry, now=None):
             if POKEMON and node["source"] == POKEMON["source"]:
                 raise PokemonFieldsPending("Native rendering disagrees with the original Pokemon proxy")
             raise RuntimeError(f"Native rendering disagrees with the original {source} proxy")
-        enriched = (committed_proxy_fields(entry, original, node, source)
-                    if "clash_extra" in node else original | entry)
+        try:
+            enriched = (committed_proxy_fields(entry, original, node, source)
+                        if "clash_extra" in node else original | entry)
+        except UnboundProxyField as error:
+            if POKEMON and node["source"] == POKEMON["source"]:
+                raise PokemonFieldsPending("Optional source fields are not bound to the native commit") from error
+            raise RuntimeError(str(error)) from error
         digest = proxy_identity(enriched)
         identity = proxy_identity(enriched, variant=True)
         region = (node["link_country"] or "").upper()
@@ -580,7 +628,9 @@ def managed_proxies(proxies, members, originals, registry, now=None):
 
 
 class NativeUnlockPending(RuntimeError):
-    pass
+    def __init__(self, message, *, category="missing_evidence"):
+        super().__init__(message)
+        self.category = category
 
 
 def native_unlock_batch(db, job, now, after=None, *, providers=None, count=None):
@@ -600,8 +650,9 @@ def native_unlock_batch(db, job, now, after=None, *, providers=None, count=None)
         summary = json.loads(result or "{}")
     except json.JSONDecodeError:
         summary = {}
-    if (not start or not end or not now - NATIVE_MAX_AGE <= start <= end <= now
-            or (after is not None and start < after)
+    if start and end and (start < now - NATIVE_MAX_AGE or (after is not None and start < after)):
+        raise NativeUnlockPending("Waiting for a current full unlock census", category="expired")
+    if (not start or not end or not start <= end <= now
             or not isinstance(summary, dict) or summary.get("unlockEnabled") is not True
             or not isinstance(summary.get("unlockProviders"), list)
             or not all(service in summary["unlockProviders"]
@@ -683,6 +734,10 @@ def pokemon_inputs(db, members, now, cycle, previous=None):
         raise NativeUnlockPending("Waiting for Pokemon source commit")
     began, finished, observed = (native_time(stamp) for stamp in
                                  (commit["started_at"], commit["completed_at"], updated))
+    if commit["status"] in ("error", "failed", "cancelled"):
+        raise NativeUnlockPending("Pokemon source update failed", category="source_update_failed")
+    if finished and finished < max(cycle - timedelta(hours=1), now - NATIVE_MAX_AGE):
+        raise NativeUnlockPending("Pokemon source commit is not current", category="expired")
     if (commit["status"] != "completed" or not SOURCE_COMPLETE.fullmatch(commit["message"] or "")
             or not all((began, finished, observed))
             or not max(cycle - timedelta(hours=1), now - NATIVE_MAX_AGE) <= finished <= start
@@ -703,7 +758,7 @@ def pokemon_inputs(db, members, now, cycle, previous=None):
                  for node in current.values()))})
 
 
-def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
+def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=None):
     now = datetime.now(UTC)
     path = HOME / "guarded-release.json"
     previous = json.loads(path.read_bytes()).get("sources", {}) if path.is_file() else {}
@@ -715,6 +770,8 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
         except PokemonFieldsPending:
             if include_pokemon:
                 raise
+            if diagnostics is not None:
+                diagnostics["optional_source"] = "inventory_conflict"
             members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON))
         batch = native_unlock_batch(db, job, now, after)
         _, start, _ = batch
@@ -798,9 +855,11 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
             if include_pokemon is not False:
                 try:
                     optional, receipt = pokemon_inputs(db, members, now, cycle, previous.get(source))
-                except NativeUnlockPending:
+                except NativeUnlockPending as error:
                     if include_pokemon:
                         raise
+                    if diagnostics is not None:
+                        diagnostics.setdefault("optional_source", error.category)
                 else:
                     sources[source] = receipt
             if optional is None:
@@ -821,7 +880,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None):
 
 
 def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None,
-                           dasho_full_census=True, liangxin_full_census=False):
+                           dasho_full_census=True, liangxin_full_census=False, diagnostics=None):
     paths = explicit_paths(proxies)
     exits = exits or {}
     latest = {}
@@ -860,6 +919,11 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             provider = result.get("provider")
             if provider not in AI_SERVICE.values() or (optional and provider != "openai"):
                 continue
+            status = result.get("status")
+            if diagnostics is not None and status != "available":
+                category = status if status in ("unknown", "error", "partial", "restricted", "unavailable") else "unknown"
+                counts = diagnostics.setdefault(row.get("source", "unknown"), {}).setdefault(provider, {})
+                counts[category] = counts.get(category, 0) + 1
             dasho_openai = POKEMON and name.startswith("D|") and provider == "openai"
             liangxin_openai = liangxin_full_census and name.startswith("L|") and provider == "openai"
             if (receipt is not None and observed and row["landing_ip"] and observed != row["landing_ip"]
@@ -879,7 +943,7 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                     continue
             else:
                 stamp = expiry - 12 * HOUR
-            status = ("success" if result.get("status") == "available"
+            status = ("success" if status == "available"
                       and (not (optional or liangxin_openai) or region == "SG")
                       and (not dasho_openai or region == "US") else "failed")
             # The measured path can be shared, but native unlock belongs to this source alias.
@@ -1335,21 +1399,18 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     regions = {name: exit_region(exit_round.get(identities[name]), (region_hints or {}).get(name))
                for name in ordinary}
     health_endpoints = observations.get("health_endpoints", {})
-    client_controls = CLIENT_HEALTH_URL in observations.get("client_health_controls", ())
 
     def dasho_verified(name):
         identity = identities[name]
         row = health_endpoints.get(identity, {})
         exit_evidence = exit_round.get(identity)
-        return (client_controls and exit_evidence is not None and exit_evidence.result == "success"
+        return (exit_evidence is not None and exit_evidence.result == "success"
                 and exit_evidence.exit_country == "US"
                 and len(row.get("states", {})) == 2
                 and set(row["states"].values()) == {"success"}
                 and CLIENT_HEALTH_URL in row.get("client_ready", ()))
 
     def head_ms(name):
-        if not client_controls:
-            return None
         row = health_endpoints.get(identities[name], {})
         status, seconds = row.get("client_checks", {}).get(CLIENT_HEALTH_URL, (None, None))
         return seconds * 1000 if status == "success" and type(seconds) in (int, float) and 0 < seconds else None
@@ -1642,8 +1703,8 @@ def readback_stage(phase, target):
 def verify_public_geo(origin, staging):
     for name in GEO.values():
         expected = (staging / name).read_bytes()
-        with readback_stage("formal-geodata", name), MANAGEMENT_HTTP.open(
-            Request(f"{origin}/{name}", headers={"Accept-Encoding": "identity"}), timeout=30,
+        with readback_stage("formal-geodata", name), open_with_budget(
+            MANAGEMENT_HTTP, Request(f"{origin}/{name}", headers={"Accept-Encoding": "identity"}), seconds=90,
         ) as response:
             if (response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity"
                     or response.read(len(expected) + 1) != expected):
@@ -1886,28 +1947,39 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
     registry_path = HOME / "numbering.json"
     registry = json.loads(registry_path.read_bytes()) if registry_path.exists() else {"D": {}, "L": {}}
 
+    field_updates, settings_seen = {}, {}
     if POKEMON and include_pokemon:
         source = POKEMON["source"]
         try:
             originals = original_proxies({n: row for n, row in refreshed.items() if row["source"] == source},
-                                         degraded=source_fields_degraded)
-            if source in source_fields_degraded:
-                raise NativeUnlockPending("Pokemon original fields are not fresh")
+                                         degraded=source_fields_degraded, updates=field_updates,
+                                         settings_seen=settings_seen)
+            if source_fields_degraded is not None and source in source_fields_degraded:
+                raise NativeUnlockPending("Pokemon original fields are not fresh", category="source_download_failed")
+        except NativeUnlockPending as error:
+            raise PokemonFieldsPending("Waiting for verified Pokemon fields", category=error.category) from error
         except (RuntimeError, ValueError) as error:
-            raise PokemonFieldsPending("Waiting for verified Pokemon fields") from error
+            raise PokemonFieldsPending("Waiting for verified Pokemon fields", category="original_source_unverified") from error
         originals.update(original_proxies({n: row for n, row in refreshed.items() if row["source"] != source},
-                                         degraded=source_fields_degraded, retain=retained_sources))
+                                         degraded=source_fields_degraded, retain=retained_sources,
+                                         updates=field_updates, settings_seen=settings_seen))
     else:
-        originals = original_proxies(refreshed, degraded=source_fields_degraded, retain=retained_sources)
+        originals = original_proxies(refreshed, degraded=source_fields_degraded, retain=retained_sources,
+                                     updates=field_updates, settings_seen=settings_seen)
+    assembled = managed_proxies(inventory, refreshed, originals, registry)
     if field_digests is not None:
-        for source in SOURCES:
+        for source in {row["source"] for row in refreshed.values()} | set(SOURCES):
             field_digests[source] = snapshot_stamp({name: originals[name] for name, row in refreshed.items()
                                                     if row["source"] == source})
+    if any(original_source_settings(source) != settings for source, settings in settings_seen.items()):
+        raise NativeUnlockPending("Source download settings changed during field verification")
     current = read_inventory()
     if (inventory_state != native_inventory(current)
             or committed_field_inventory(refreshed) != committed_field_inventory(current)):
         raise RuntimeError("Source changed during original proxy field verification")
-    return managed_proxies(inventory, refreshed, originals, registry), registry, native_inventory(refreshed)
+    for path, fields in field_updates.items():
+        write_state(path, fields)
+    return assembled, registry, native_inventory(refreshed)
 
 
 class PokemonFieldsPending(NativeUnlockPending):
@@ -2054,9 +2126,11 @@ def build_preview(args, *, native_after=None):
     choice = False if POKEMON and uncommitted and preparation.get("pokemon") is False else None
     withdrawals = read_withdrawals() if POKEMON else None
     field_fallbacks, field_digests = [], {}
+    diagnostics = ({"optional_source": preparation.get("optional_source", "unconfirmed_source_or_census")}
+                   if choice is False else {})
 
     def collect_inventory(include):
-        extra = {"include_pokemon": include} if POKEMON else {}
+        extra = {"include_pokemon": include, "diagnostics": diagnostics} if POKEMON else {}
         inputs = guarded_inputs(args.native_unlock_job, "preview-sources", after=native_after, **extra)
         members, _, sources, degraded, _ = inputs
         with_pokemon = POKEMON and POKEMON["source"] in sources
@@ -2072,13 +2146,18 @@ def build_preview(args, *, native_after=None):
 
     try:
         inputs, prepared = collect_inventory(choice)
-    except PokemonFieldsPending:
+    except PokemonFieldsPending as error:
+        diagnostics["optional_source"] = (error.category if error.category != "missing_evidence"
+                                          else "unverified_retained_fields")
         field_fallbacks.clear()
         field_digests.clear()
         inputs, prepared = collect_inventory(False)
     members, batch_receipt, sources, degraded, source_revision = inputs
     (proxies, _, _, aliases), registry, source_state = prepared
     with_pokemon = bool(POKEMON and POKEMON["source"] in sources)
+    if POKEMON and not with_pokemon:
+        LOGGER.info("Excluded optional source=%s phase=preview source_revision=%s reason=%s",
+                    POKEMON["source"], source_revision, diagnostics.get("optional_source", "missing_evidence"))
     if POKEMON and not with_pokemon and not previous_release.get("pokemon_integration"):
         raise NativeUnlockPending("First Pokemon publication requires its complete source and census")
     verified_sources = dict(sources)
@@ -2110,6 +2189,8 @@ def build_preview(args, *, native_after=None):
                        "slot": slot, "paths": paths, "rounds": []}
         if POKEMON:
             preparation["pokemon"] = with_pokemon
+            if not with_pokemon:
+                preparation["optional_source"] = diagnostics.get("optional_source", "unconfirmed_source_or_census")
     rounds = preparation["rounds"]
     if 0 < len(rounds) < 3 and epoch_ms() < rounds[-1]["finished"] + STABILITY_GAP:
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
@@ -2128,6 +2209,8 @@ def build_preview(args, *, native_after=None):
             speed_filter["dasho_retry"] = (CLIENT_HEALTH_URL,
                 {item.identity for item in ready if item.native_name.startswith("D|")})
             speed_filter["liangxin_retry"] = {item.identity for item in ready if item.native_name.startswith("L|")}
+        if POKEMON:
+            speed_filter["client_target"] = CLIENT_HEALTH_URL
         round_record = collect_round(proxies, args.probes, preparation.get("latest", previous),
                                      health_only=len(rounds) < 2, **speed_filter)
         round_record["finished"] = epoch_ms()
@@ -2164,8 +2247,10 @@ def build_preview(args, *, native_after=None):
                  if item["metric"] == "exit" and item["result"] == "success"}
         census = {"dasho_full_census": sources[SOURCES[0]]["chatgpt_full_census"],
                   "liangxin_full_census": sources[SOURCES[1]]["chatgpt_full_census"]} if POKEMON else {}
+        diagnostics["native_ai_non_available"] = {}
         native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
-                                           batch=batch_receipt, exits=exits, **census)
+                                           batch=batch_receipt, exits=exits,
+                                           diagnostics=diagnostics["native_ai_non_available"], **census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         ordering = {}
         rejoined = {}
@@ -2203,6 +2288,8 @@ def build_preview(args, *, native_after=None):
                              for pool, sequence in ordering.items()
                              if pool != POKEMON_ORDER_KEY or with_pokemon
                              for identity in sequence if identity in released})
+            if with_pokemon and not ordering.get(POKEMON_ORDER_KEY):
+                diagnostics["optional_source"] = "no_qualified_paths"
         if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(POKEMON_ORDER_KEY):
             # Next eligible round must use new observations, not a replay of three stale passes.
             preparation_path.unlink()
@@ -2222,6 +2309,7 @@ def build_preview(args, *, native_after=None):
         "native_unlock_task": (batch_receipt[SOURCES[0]] if POKEMON else batch_receipt)[0],
         "sources": sources, "source_revision": source_revision,
         "degraded_sources": fallbacks, "verified_sources": verified_sources, "source_fields": field_digests,
+        "diagnostics": diagnostics,
         "inventory": snapshot_stamp(sorted(source_state)), "registry": registry,
         "templates": {kind: raw for kind, (raw, _) in configs.items()},
         "snapshots": snapshots,
@@ -2533,6 +2621,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                           "sources": candidate["verified_sources"], "source_fields": candidate["source_fields"],
                           "degraded_sources": candidate["degraded_sources"],
                           "script": script_digest}
+        if "diagnostics" in candidate:
+            release_record["diagnostics"] = candidate["diagnostics"]
         if POKEMON:
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",

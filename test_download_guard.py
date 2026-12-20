@@ -50,10 +50,28 @@ class DownloadGuardTest(unittest.TestCase):
         self.good = publisher.guarded_at(raw, self.candidate["snapshots"][raw["x-home-snapshot"]], self.now)
         self.response = (200, {"Content-Type": "text/plain"}, publisher.dump_profile(self.good).encode())
 
-    def download(self, reply=None, clock=None, method="GET", uri=None, *, proof=None):
+    def download(self, reply=None, clock=None, method="GET", uri=None, *, proof=None, observe_delivery=None):
         with (patch.object(guard, "fetch", return_value=reply or self.response),
               patch.object(guard, "epoch_ms", side_effect=clock, return_value=self.now)):
-            return guard.download(self.home, self.identities, method, uri or self.uri, {}, proof=proof)
+            return guard.download(self.home, self.identities, method, uri or self.uri, {},
+                                  proof=proof, observe_delivery=observe_delivery)
+
+    def test_delivery_tracks_current_generation_separately_from_remaining_window(self):
+        status = guard.DeliveryStatus()
+        generation, _ = guard.admission(self.home, self.identities)
+        seen = {"observe_delivery": status.observe}
+        self.assertEqual(status.state(generation, self.identities), "unknown")
+        with self.assertRaises(guard.NON_DELIVERY):
+            self.download(reply=(200, {}, b"proxies: []\n"), **seen)
+        self.assertEqual(status.state(generation, self.identities), "failed")
+        self.download(method="HEAD", **seen)
+        self.assertEqual(status.state(generation, self.identities), "failed")
+        for token in self.tokens.values():
+            self.download(uri=f"/c/?client=mihomo&token={token}", **seen)
+        self.assertEqual(status.state(generation, self.identities), "verified")
+        self.assertEqual(status.state(("next",), self.identities), "unknown")
+        status.observe(publisher.digest_text(self.tokens["openclash"]), ("old",), 0, False)
+        self.assertEqual(status.state(generation, self.identities), "verified")
 
     def test_normal_response_keeps_original_native_document_and_head_metadata(self):
         self.assertEqual(self.download(), self.response)

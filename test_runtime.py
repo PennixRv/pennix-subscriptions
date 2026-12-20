@@ -156,6 +156,21 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(json.loads((home / ".guarded-scheduled-slot.json").read_bytes())["status"],
                              "verified")
 
+    def test_long_failures_cool_down_from_the_actual_end(self):
+        start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
+        finished = start + timedelta(minutes=40)
+        for error, delay in ((publisher.NativeUnlockPending("still running"), 5), (RuntimeError("failed"), 30)):
+            with self.subTest(delay=delay), TemporaryDirectory() as temporary:
+                home = Path(temporary)
+
+                def fails():
+                    raise error
+
+                schedule.attempt(start.isoformat(), home, fails, guarded=True, now=start, clock=lambda: finished)
+                marker = home / ".guarded-scheduled-slot.json"
+                self.assertEqual(json.loads(marker.read_bytes())["retry_after"],
+                                 (finished + timedelta(minutes=delay)).isoformat())
+
     def test_stability_wait_releases_lock_and_retries_only_at_finished_round_deadline(self):
         start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)
         with TemporaryDirectory() as temporary:
