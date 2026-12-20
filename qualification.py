@@ -20,6 +20,7 @@ class Observation:
     exit_ip: str | None = None
     exit_checks: dict[str, str] | None = None
     native_name: str | None = None
+    latency_ms: float | None = None
 
 
 def stability_deadlines(rounds, now, health_urls):
@@ -61,7 +62,7 @@ def exit_region(evidence, hint=None):
 
 
 def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None,
-                        region_hints=None, pokemon_names=()):
+                        region_hints=None, pokemon_names=(), liangxin_names=()):
     """Return ordinary, fresh and individual AI expiry sets for one input snapshot.
 
     Health and native unlock are independent: a recovered node may use an
@@ -116,6 +117,13 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
             if name in pokemon_names:
                 if (business != "openai" or item.exit_country != "SG"
                         or not exit_evidence or exit_evidence.result != "success"):
+                    continue
+                country = "SG"
+            if name in liangxin_names and business == "openai":
+                if (item.exit_country != "SG" or item.latency_ms is None
+                        or not 0 < item.latency_ms < 500 or not exit_evidence
+                        or exit_evidence.result != "success" or exit_evidence.exit_country != "SG"
+                        or exit_evidence.exit_checks != {"trace": "SG", "json": "SG"}):
                     continue
                 country = "SG"
             expiry = min(normal, item.observed_at + 12 * HOUR)

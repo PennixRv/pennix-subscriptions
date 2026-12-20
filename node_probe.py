@@ -415,20 +415,27 @@ def controlled_targets(settings):
     return active
 
 
-def retry_dasho_checks(paths, probes, started, endpoints, observations, target, identities):
+def retry_client_checks(paths, probes, started, endpoints, observations, target, dasho, liangxin=()):
     exits = {item.identity: item for item in observations if item.metric == "exit"}
     eligible = {}
     for name, (path, identity) in paths.items():
         row, exit_check = endpoints.get(identity), exits.get(identity)
-        if (identity not in identities or not row or not exit_check
-                or set(row["states"].values()) != {"success"}
-                or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
+        if identity in eligible or (identity not in dasho and identity not in liangxin) or not row or not exit_check:
             continue
         head = row["client_checks"].get(target, (None, None))[0]
+        if identity in liangxin:
+            if (head == "success" and exit_check.result == "unknown"
+                    and set(exit_check.exit_checks.values()) <= {"SG", "http_429"}
+                    and "http_429" in exit_check.exit_checks.values()):
+                eligible[identity] = name, path, False, True
+                continue
+        if (identity not in dasho or set(row["states"].values()) != {"success"}
+                or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
+            continue
         if head not in {"timeout", "success"}:
             continue
         if head == "timeout" or exit_check.result == "unknown":
-            eligible[name] = path, identity, head == "timeout", exit_check.result == "unknown"
+            eligible[identity] = name, path, head == "timeout", exit_check.result == "unknown"
     if not eligible:
         return
     timeout = probes["timeout"]
@@ -437,7 +444,7 @@ def retry_dasho_checks(paths, probes, started, endpoints, observations, target, 
         return
 
     def measure(item):
-        name, (path, identity, retry_head, retry_exit) = item
+        identity, (name, path, retry_head, retry_exit) = item
         try:
             with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False, "hosts": {}}) as port:
                 head = client_health(target, port, timeout) if retry_head else None
@@ -464,7 +471,8 @@ def retry_dasho_checks(paths, probes, started, endpoints, observations, target, 
                                             result.country, result.ip, result.checks))
 
 
-def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None, dasho_retry=None):
+def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None,
+                  dasho_retry=None, liangxin_retry=()):
     """Keep positive observations; declare negatives only with full controls."""
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
@@ -546,7 +554,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     if complete and not health_only and "exit" in settings and dasho_retry:
         target, identities = dasho_retry
         if target in record["client_health_controls"]:
-            retry_dasho_checks(paths, settings, started, endpoints, first, target, identities)
+            retry_client_checks(paths, settings, started, endpoints, first, target, identities, liangxin_retry)
     record["records"].extend(asdict(item) for item in first)
     if throughput_names is not None:
         speed_paths = {name: value for name, value in paths.items() if name in throughput_names}

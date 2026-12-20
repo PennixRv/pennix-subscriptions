@@ -19,7 +19,7 @@ from node_probe import (
     health_probe,
     ipv4_probe_paths,
     measure_download,
-    retry_dasho_checks,
+    retry_client_checks,
     sample_speed,
     speed_band,
     speed_evidence,
@@ -287,12 +287,30 @@ class ProbeTest(unittest.TestCase):
               patch("node_probe.client_health", return_value=("success", .02)) as head,
               patch("node_probe.core_tunnel", return_value=nullcontext(42)),
               patch("node_probe.exit_probe", return_value=ExitProbe("success", "US", None, {}))):
-            retry_dasho_checks(paths, settings, 10, endpoints, records, target, set(paths))
+            retry_client_checks(paths, settings, 10, endpoints, records, target, set(paths))
         wait.assert_called_once_with(12)
         head.assert_called_once_with("a", 42, 5)
         self.assertEqual(endpoints["recover"]["client_ready"], ["a"])
         self.assertEqual(endpoints["recover"]["first_exit"]["observed_at"], 11)
         self.assertEqual([(r.identity, r.result) for r in records[3:]], [("recover", "success")])
+
+    def test_liangxin_retries_only_rate_limited_exit_with_successful_head(self):
+        settings = {"health": ["a", "b"], "timeout": 5, "concurrency": 1, "exit": {}}
+        paths = {k: ([NODE], k) for k in ("rate_limited", "wrong_country", "no_head")}
+        endpoints = {k: {"client_checks": {"a": ("timeout", None) if k == "no_head" else ("success", .02)}}
+                     for k in paths}
+        records = [Observation(k, "exit", 10, 11, "unknown", country, exit_checks={
+            "trace": country, "json": "http_429"}) for k, country in
+            (("rate_limited", "SG"), ("wrong_country", "US"), ("no_head", "SG"))]
+        with (patch("node_probe.sleep"),
+              patch("node_probe.controlled_targets", return_value=settings["health"]),
+              patch("node_probe.client_health_passes", return_value=True),
+              patch("node_probe.core_tunnel", return_value=nullcontext(42)),
+              patch("node_probe.exit_probe", return_value=ExitProbe("success", "SG", None, {
+                  "trace": "SG", "json": "SG"})) as exit_probe):
+            retry_client_checks(paths, settings, 10, endpoints, records, "a", set(), set(paths))
+        exit_probe.assert_called_once_with({}, 42, 5)
+        self.assertEqual([(r.identity, r.result) for r in records[3:]], [("rate_limited", "success")])
 
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}

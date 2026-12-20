@@ -157,6 +157,94 @@ class ProfileTest(unittest.TestCase):
                                                          now, batch=receipt, exits={identity: "8.8.4.4"})
                 self.assertEqual([item.metric for item in result], expected)
 
+    def test_liangxin_native_openai_requires_same_window_but_not_same_ip(self):
+        now = datetime(2026, 12, 20, 10, 55, tzinfo=UTC)
+        measured = (now - timedelta(minutes=2)).isoformat()
+        identity = explicit_paths([OTHER])[OTHER["name"]][1]
+        receipt = {"liangxin": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
+        base = dict(source="liangxin", latency_check_at=measured, unlock_check_at=measured,
+                    delay_status="success", delay_time=499, landing_ip="8.8.8.8")
+        for delay, stamp, status, region, expected in (
+            (499, measured, "available", "SG", ["success"]),
+            (500, measured, "available", "SG", []),
+            (499, now.isoformat(), "available", "SG", []),
+            (499, measured, "error", "SG", ["failed"]),
+            (499, measured, "available", "US", ["failed"]),
+        ):
+            payload = {"providers": [{"provider": provider, "status": status, "region": region}
+                                     for provider in ("openai", "gemini")]}
+            row = base | dict(delay_time=delay, latency_check_at=stamp, unlock_summary=json.dumps(payload))
+            verified = publisher.native_ai_observations([OTHER], {"l": OTHER["name"]}, {"l": row}, now,
+                batch=receipt, exits={identity: "2001:4860:4860::8888"}, liangxin_full_census=True)
+            self.assertEqual([(item.metric, item.result) for item in verified],
+                             [("openai", result) for result in expected])
+
+    def test_liangxin_priority_is_verified_and_us_stays_in_the_ordinary_pool(self):
+        now, health = 20 * HOUR, publisher.CLIENT_HEALTH_URL
+        priority_pools = publisher.CHATGPT_PRIORITY
+        dasho = publisher.CHATGPT_DASHO
+        us = OTHER | {"name": "L|US|2", "server": "192.0.2.12"}
+        pokemon = NODE | {"name": "Pokemon|SG|1", "server": "192.0.2.13"}
+        nodes = [NODE, OTHER, us, pokemon]
+        ids = {name: pair[1] for name, pair in explicit_paths(nodes).items()}
+        records = []
+        endpoints = {}
+        for node, country, native_ms, head in ((NODE, "US", 320, .16), (OTHER, "SG", 150, .14),
+                                                (us, "US", 220, .12), (pokemon, "SG", 200, .20)):
+            name = node["name"]
+            identity = ids[name]
+            records.extend(asdict(item) for item in (
+                Observation(identity, "health", now, now, "success"),
+                Observation(identity, "openai", now, now, "success", country,
+                            native_name=name, latency_ms=native_ms),
+                Observation(identity, "exit", now, now, "success", country,
+                            exit_checks={"trace": country, "json": country}),
+            ))
+            endpoints[identity] = {"states": {"a": "success", "b": "success"},
+                                   "client_ready": [health], "client_checks": {health: ("success", head)}}
+        state = {"outage": False, "round": now, "records": records, "speed": {},
+                 "health_endpoints": endpoints, "client_health_controls": [health]}
+        legacy_exit = {**state, "health_endpoints": {}}
+        for raw, wire in guarded_pair(rule_bundle(), [us], legacy_exit,
+                                      "home.test", "https://geo.home.test", now, full_names=True).values():
+            old_pool = group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT_LIANGXIN)
+            self.assertEqual((old_pool["type"], old_pool["proxies"]), ("url-test", ["Liangxin|US|2"]))
+
+        def render(previous, expected, *, withdrawn=(), flags=None):
+            priority = {}
+            profiles = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now,
+                                    full_names=True, priority=priority, previous_priority=previous,
+                                    stable=flags if flags is not None else dict.fromkeys(ids.values(), now + HOUR),
+                                    rates={pokemon["name"]: (publisher.Decimal("1"), False)},
+                                    withdrawals={key: {"state": "withdrawn"} for key in withdrawn})
+            for raw, wire in profiles.values():
+                result = publisher.guarded_at(raw, wire, now)
+                self.assertEqual(group(result, publisher.CHATGPT)["proxies"], expected)
+                self.assertEqual(group(result, publisher.CHATGPT_LIANGXIN)["type"], "fallback")
+                self.assertTrue(any(name.endswith("|2") for name in
+                                    group(result, f"{publisher.DEFAULT} Liangxin")["proxies"]))
+                self.assertTrue(all("|SG|" in name or name == "REJECT" for name in
+                                    group(result, publisher.CHATGPT_LIANGXIN)["proxies"]))
+                self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
+                    {raw["x-home-snapshot"]: wire}))), result)
+            return priority
+
+        liangxin_first = render({}, [*priority_pools[::-1], dasho])
+        self.assertEqual(liangxin_first["reason"], "liangxin-leads-both")
+        self.assertEqual(render(liangxin_first, [priority_pools[0], dasho],
+                                withdrawn=(ids[OTHER["name"]],))["order"], list(priority_pools[::-1]))
+        endpoints[ids[OTHER["name"]]]["client_checks"][health] = ("success", .18)
+        self.assertEqual(render(liangxin_first, [*priority_pools[::-1], dasho])["reason"], "no-clear-lead")
+        for row in records:
+            if row["metric"] == "openai" and row["identity"] == ids[pokemon["name"]]:
+                row["latency_ms"] = 90
+        endpoints[ids[pokemon["name"]]]["client_checks"][health] = ("success", .12)
+        self.assertEqual(render(liangxin_first, [*priority_pools, dasho])["reason"], "pokemon-leads-both")
+        for row in records:
+            if row["metric"] == "exit" and row["identity"] == ids[OTHER["name"]]:
+                row["exit_checks"] = {"trace": "SG", "json": "US"}
+        render(liangxin_first, [priority_pools[0], dasho])
+
     def test_pokemon_rates_distinguish_unmarked_and_ambiguous(self):
         rates = publisher.pokemon_rates({"unmarked": "Pokemon|SG|1",
                                           "[3x] and [8x]": "Pokemon|SG|2",
