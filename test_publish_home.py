@@ -319,6 +319,24 @@ class ProfileTest(unittest.TestCase):
                 db.execute("ROLLBACK TO invalid")
                 db.execute("RELEASE invalid")
 
+    def test_native_non_available_statuses_are_diagnostics_not_qualifications(self):
+        now = datetime.now(UTC).replace(microsecond=0)
+        observed = (now - timedelta(minutes=2)).isoformat()
+        node = NODE | {"name": "Pokemon|SG|1"}
+        receipt = {"pokemon": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
+        for status in ("unknown", "error", "partial", "restricted"):
+            with self.subTest(status=status), patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                diagnostic = {}
+                results = publisher.native_ai_observations([node], {"p": node["name"]}, {"p": {
+                    "source": "pokemon", "unlock_check_at": observed, "latency_check_at": observed,
+                    "delay_time": 499, "delay_status": "success", "landing_ip": "8.8.8.8",
+                    "unlock_summary": json.dumps({"providers": [
+                        {"provider": "openai", "status": status, "region": "SG"},
+                    ]}),
+                }}, now, batch=receipt, diagnostics=diagnostic)
+                self.assertEqual(results, [])
+                self.assertEqual(diagnostic, {"pokemon": {"openai": {status: 1}}})
+
     def test_source_operator_hints_are_positive_explicit_and_canonical(self):
         for original, hint in {
             "香港 [移动]": "移动",

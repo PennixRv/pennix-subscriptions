@@ -899,15 +899,6 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 # The native job tests a node link, not a publisher-defined multi-hop path.
                 continue
             observed = exits.get(identity)
-        if optional:
-            latency_at = native_time(row["latency_check_at"])
-            latency = row["delay_time"]
-            if (receipt is None or not observed or observed != row["landing_ip"]
-                    or row["delay_status"] != "success" or type(latency) not in (int, float)
-                    or not 0 < latency < 500 or latency_at is None
-                    or not receipt[1] <= latency_at <= receipt[2]):
-                continue
-            expiry = min(expiry, age_window(row["latency_check_at"], now) or 0)
         try:
             payload = json.loads(row["unlock_summary"] or "{}")
         except json.JSONDecodeError:
@@ -924,6 +915,15 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 category = status if status in ("unknown", "error", "partial", "restricted", "unavailable") else "unknown"
                 counts = diagnostics.setdefault(row.get("source", "unknown"), {}).setdefault(provider, {})
                 counts[category] = counts.get(category, 0) + 1
+            if optional:
+                latency_at = native_time(row["latency_check_at"])
+                latency = row["delay_time"]
+                if (receipt is None or not observed or observed != row["landing_ip"]
+                        or row["delay_status"] != "success" or type(latency) not in (int, float)
+                        or not 0 < latency < 500 or latency_at is None
+                        or not receipt[1] <= latency_at <= receipt[2]):
+                    continue
+                expiry = min(expiry, age_window(row["latency_check_at"], now) or 0)
             dasho_openai = POKEMON and name.startswith("D|") and provider == "openai"
             liangxin_openai = liangxin_full_census and name.startswith("L|") and provider == "openai"
             if (receipt is not None and observed and row["landing_ip"] and observed != row["landing_ip"]
