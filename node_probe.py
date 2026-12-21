@@ -396,11 +396,14 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
             continue
         head = row["client_checks"].get(target, (None, None))[0]
         if identity in liangxin:
-            if (head == "success" and exit_check.result == "unknown"
-                    and set(exit_check.exit_checks.values()) <= {"SG", "http_429"}
-                    and "http_429" in exit_check.exit_checks.values()):
-                eligible[identity] = name, path, False, True
-                continue
+            checks = exit_check.exit_checks or {}
+            exit_confirmed = (exit_check.result == "success" and exit_check.exit_country == "SG"
+                              and checks == {"trace": "SG", "json": "SG"})
+            limited = (exit_check.result == "unknown" and set(checks.values()) <= {"SG", "http_429"}
+                       and "http_429" in checks.values())
+            if (head == "timeout" and exit_confirmed) or (head in {"success", "timeout"} and limited):
+                eligible[identity] = name, path, head == "timeout", limited
+            continue
         if (identity not in dasho or set(row["states"].values()) != {"success"}
                 or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
             continue

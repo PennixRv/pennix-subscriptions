@@ -245,6 +245,16 @@ class ProfileTest(unittest.TestCase):
                 row["exit_checks"] = {"trace": "SG", "json": "US"}
         render(liangxin_first, [priority_pools[0], dasho])
 
+        for row in records:
+            if row["metric"] == "exit" and row["identity"] == ids[OTHER["name"]]:
+                row["exit_checks"] = {"trace": "SG", "json": "SG"}
+        recovered = endpoints[ids[OTHER["name"]]]
+        recovered.update(client_checks={health: ("timeout", None)}, client_retry=("success", .10),
+                         client_retested=True)
+        render(liangxin_first, [*priority_pools[::-1], dasho])
+        recovered["client_retry"] = ("http_403", None)
+        render(liangxin_first, [priority_pools[0], dasho])
+
     def test_pokemon_rates_distinguish_unmarked_and_ambiguous(self):
         rates = publisher.pokemon_rates({"unmarked": "Pokemon|SG|1",
                                           "[3x] and [8x]": "Pokemon|SG|2",
@@ -336,6 +346,18 @@ class ProfileTest(unittest.TestCase):
                 }}, now, batch=receipt, diagnostics=diagnostic)
                 self.assertEqual(results, [])
                 self.assertEqual(diagnostic, {"pokemon": {"openai": {status: 1}}})
+
+    def test_gemini_missing_marker_is_diagnosed_separately_without_qualifying(self):
+        now = datetime.now(UTC)
+        diagnostics = {}
+        rows = [{"provider": "gemini", "status": "restricted", "region": "US", "reason": reason}
+                for reason in ("gemini_marker_missing", "region_restricted")]
+        records = publisher.native_ai_observations([NODE], {"d": NODE["name"]}, {"d": {
+            "source": "dasho", "unlock_check_at": now.isoformat(),
+            "unlock_summary": json.dumps({"providers": rows}),
+        }}, now, diagnostics=diagnostics)
+        self.assertEqual([(row.metric, row.result) for row in records], [("gemini", "failed")])
+        self.assertEqual(diagnostics, {"dasho": {"gemini": {"marker_missing": 1, "restricted": 1}}})
 
     def test_source_operator_hints_are_positive_explicit_and_canonical(self):
         for original, hint in {
