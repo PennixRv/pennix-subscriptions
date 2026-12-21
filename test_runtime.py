@@ -108,6 +108,9 @@ class RuntimeTest(unittest.TestCase):
             self.assertFalse(schedule.publish_cycle("settings", "key", True))
             preview.return_value = {"outage": False, "pokemon_present": False}
             self.assertEqual(schedule.publish_cycle("settings", "key", True), "verified_two_sources")
+            slot = schedule.due_slot(datetime(2026, 1, 1, 22, 7, tzinfo=UTC), guarded=True)
+            self.assertEqual(schedule.publish_cycle("settings", "key", True, slot=slot), "verified_two_sources")
+            preview.assert_called_with("settings", native_after=slot.replace(minute=0), scheduled_slot=slot)
 
     def test_degraded_slot_retries_without_overriding_pending_native_write(self):
         start = datetime(2026, 1, 2, 0, 5, tzinfo=schedule.ZONE)

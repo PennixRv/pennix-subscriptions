@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import publisher
+import stability_shadow
 from node_probe import explicit_paths
 from qualification import HOUR, STABILITY_GAP, Observation, stability_deadlines
 
@@ -261,3 +262,67 @@ class StabilityTest(unittest.TestCase):
             publisher.build_preview(self.args)
         prepared = json.loads((self.home / "guarded-stability.json").read_bytes())
         self.assertEqual([r["round"] for r in prepared["rounds"]], [self.clock])
+
+    def test_shadow_slot_outlives_candidate_failure_and_manual_does_not_write(self):
+        slot = datetime.fromtimestamp(self.clock / 1000, UTC)
+        file = self.home / stability_shadow.FILENAME
+        self.args.probes["timeout"] = 10
+        for row in self.sources.values():
+            row["chatgpt_full_census"] = True
+        publisher.write_state(self.home / "guarded-release.json", {
+            "pokemon_integration": True, "chatgpt_priority": {"order": list(publisher.CHATGPT_PRIORITY)},
+        })
+        with patch.multiple(
+            publisher, POKEMON={"source": "optional"}, enabled_airports=lambda **kwargs: (),
+            guarded_inputs=lambda *a, **kw: (self.members, dict.fromkeys(self.sources, ("task",)),
+                                             self.sources, [], "revision"),
+            read_withdrawals=lambda: {"paths": {}, "revision": 0},
+        ):
+            manual = self.prepare()
+            self.assertFalse(file.exists())
+            (self.home / "guarded-stability.json").unlink()
+            self.clock = int(slot.timestamp() * 1000)
+            actual = self.prepare(scheduled_slot=slot)
+            self.assertEqual(actual, manual)
+            saved = file.read_bytes()
+            self.assertEqual(next(iter(stability_shadow.read_slots(file)))["results"],
+                             dict.fromkeys(self.paths.values(), "pass"))
+            self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
+            self.assertEqual(file.read_bytes(), saved)
+            file.write_text('{"version":2,"slots":[]}')
+            with self.assertLogs(publisher.LOGGER, "WARNING") as warning:
+                self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
+            self.assertIn("invalid_state", " ".join(warning.output))
+            self.assertEqual(file.read_text(), '{"version":2,"slots":[]}')
+            with (patch.object(stability_shadow, "record_slot", side_effect=PermissionError(13, "private filename")),
+                  self.assertLogs(publisher.LOGGER, "WARNING") as warning):
+                self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
+            self.assertIn("state_io_error errno=13", " ".join(warning.output))
+            self.assertNotIn("private filename", " ".join(warning.output))
+
+            file.unlink()
+            with patch.object(publisher, "check_core", side_effect=RuntimeError("fixture validator failure")):
+                with self.assertRaisesRegex(RuntimeError, "validator failure"):
+                    publisher.build_preview(self.args, scheduled_slot=slot)
+            self.assertEqual(file.read_bytes(), saved)
+
+            (self.home / "guarded-stability.json").unlink()
+            file.unlink()
+            self.clock = int(slot.timestamp() * 1000)
+
+            def fail_all(*args, **kwargs):
+                row = self.collect_round(*args, **kwargs)
+                for record in row["records"]:
+                    record["result"] = "failed"
+                return row
+
+            self.collect.side_effect = fail_all
+            for _ in range(2):
+                with self.assertRaises(publisher.StabilityPending):
+                    publisher.build_preview(self.args, scheduled_slot=slot)
+                self.assertFalse(file.exists())
+                self.clock += STABILITY_GAP
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "no stable path"):
+                publisher.build_preview(self.args, scheduled_slot=slot)
+            self.assertEqual(stability_shadow.read_slots(file)[0]["results"],
+                             dict.fromkeys(self.paths.values(), "fail"))

@@ -184,7 +184,7 @@ class ProfileTest(unittest.TestCase):
         priority_pools = publisher.CHATGPT_PRIORITY
         dasho = publisher.CHATGPT_DASHO
         us = OTHER | {"name": "L|US|2", "server": "192.0.2.12"}
-        pokemon = NODE | {"name": "Pokemon|SG|1", "server": "192.0.2.13"}
+        pokemon = NODE | {"name": "Pokemon|SG|1", "server": "pokemon.fixture.test"}
         nodes = [NODE, OTHER, us, pokemon]
         ids = {name: pair[1] for name, pair in explicit_paths(nodes).items()}
         records = []
@@ -210,13 +210,27 @@ class ProfileTest(unittest.TestCase):
             old_pool = group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT_LIANGXIN)
             self.assertEqual((old_pool["type"], old_pool["proxies"]), ("url-test", ["Liangxin|US|2"]))
 
-        def render(previous, expected, *, withdrawn=(), flags=None):
+        def render(previous, expected, *, withdrawn=(), flags=None, shadow=None):
             priority = {}
-            profiles = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now,
-                                    full_names=True, priority=priority, previous_priority=previous,
-                                    stable=flags if flags is not None else dict.fromkeys(ids.values(), now + HOUR),
-                                    rates={pokemon["name"]: (publisher.Decimal("1"), False)},
-                                    withdrawals={key: {"state": "withdrawn"} for key in withdrawn})
+            options = dict(full_names=True, previous_priority=previous,
+                           stable=flags if flags is not None else dict.fromkeys(ids.values(), now + HOUR),
+                           rates={pokemon["name"]: (publisher.Decimal("1"), False)},
+                           withdrawals={key: {"state": "withdrawn"} for key in withdrawn})
+            profiles = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+                                    now, priority=priority, **options)
+            if shadow is not None:
+                observed_priority = {}
+                with self.assertLogs(publisher.LOGGER, "INFO") as captured:
+                    observed = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+                                            now, priority=observed_priority, shadow_sample=(now, shadow), **options)
+                self.assertEqual(observed, profiles)
+                self.assertEqual(observed_priority, priority)
+                report = json.loads(next(line.split(" report=", 1)[1] for line in captured.output
+                                         if " report=" in line))
+                self.assertEqual(report["suggested_groups"][0], dasho)
+                self.assertEqual(report["backup_entry_exit"]["Dasho:1/Pokemon:1"], ["unknown", "unknown"])
+                self.assertEqual(report["backup_entry_exit"]["Dasho:1/Liangxin:1"], ["different", "unknown"])
+                self.assertFalse(any(identity in str(report) for identity in ids.values()))
             for raw, wire in profiles.values():
                 result = publisher.guarded_at(raw, wire, now)
                 self.assertEqual(group(result, publisher.CHATGPT)["proxies"], expected)
@@ -229,7 +243,9 @@ class ProfileTest(unittest.TestCase):
                     {raw["x-home-snapshot"]: wire}))), result)
             return priority
 
-        liangxin_first = render({}, [*priority_pools[::-1], dasho])
+        history = [{identity: "pass" if name == NODE["name"] or i >= 2 else "fail"
+                    for name, identity in ids.items()} for i in range(6)]
+        liangxin_first = render({}, [*priority_pools[::-1], dasho], shadow=history)
         self.assertEqual(liangxin_first["reason"], "liangxin-leads-both")
         self.assertEqual(render(liangxin_first, [priority_pools[0], dasho],
                                 withdrawn=(ids[OTHER["name"]],))["order"], list(priority_pools[::-1]))
