@@ -97,6 +97,38 @@ class ShadowOrderTest(unittest.TestCase):
         self.assertEqual(report["comparisons"][0]["reason"], "cycle")
         self.assertTrue(all(row[-3:] == [3, 2, 0] for row in report["comparisons"][0]["pairs"]))
 
+    def test_retained_order_explains_conflict_and_pair_coverage(self):
+        report = self.report({"p": ["pass", "pass", "fail", "pass", "pass", "pass"],
+                              "l": ["fail", "fail", "pass", "pass", "pass", "pass"],
+                              "d": ["unknown"] * 6})
+        self.assertEqual(report["suggested_groups"], report["formal_groups"])
+        self.assertEqual(report["group_comparisons"], [
+            {"reason": "reverse_conflict", "pairs": [["P:1", "L:1", 6, 2, 1]]},
+            {"reason": "insufficient_overlap", "pairs": [["P:1", "D:1", 0, 0, 0]]},
+            {"reason": "insufficient_overlap", "pairs": [["L:1", "D:1", 0, 0, 0]]},
+        ])
+        tied = self.report(dict.fromkeys(("p", "l", "d"), ["pass", "fail"] * 3))
+        self.assertEqual(tied["suggested_groups"], tied["formal_groups"])
+        self.assertTrue(all(row["pairs"][0][-3:] == [6, 0, 0] for row in tied["group_comparisons"]))
+
+    def test_dense_order_and_pair_budget_do_not_truncate_members(self):
+        members = [(f"P:{i}", str(i), 1) for i in range(80)]
+        pools = {"Pokemon": members, "Liangxin": [], "Dasho": []}
+        series = {identity: ["fail"] * 2 + ["pass"] * 4 if index < 40 else ["pass"] * 6
+                  for index, (_, identity, _) in enumerate(members)}
+        report = self.report(series, pools=pools)
+        self.assertEqual(report["suggested_members"]["Pokemon"],
+                         [label for label, _, _ in members[40:] + members[:40]])
+        self.assertEqual(sum(len(row["pairs"]) for row in report["comparisons"]), shadow.MAX_DETAILS)
+        self.assertEqual(report["comparison_details_omitted"], 40 * 40 - shadow.MAX_DETAILS)
+        with patch.object(shadow, "MAX_PAIRS", 3_159):
+            report = self.report(series, pools=pools)
+        self.assertEqual(report["status"], "comparison_budget_exceeded")
+        self.assertEqual(report["planned_pairs"], 3_160)
+        self.assertEqual(report["formal_group_sizes"]["Pokemon"], 80)
+        self.assertNotIn("suggested_members", report)
+        self.assertEqual(len(pools["Pokemon"]), 80)
+
     def test_pokemon_multiplier_is_a_boundary_but_uses_suggested_head(self):
         pools = {"Pokemon": [("P:1", "a", 1), ("P:2", "b", 1), ("P:3", "c", 2)],
                  "Liangxin": [("L:1", "l", None)], "Dasho": []}

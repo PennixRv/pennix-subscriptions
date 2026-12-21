@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +14,27 @@ import validation
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_guarded_main_enables_only_shadow_info(self):
+        script = """
+from unittest.mock import patch
+import schedule
+
+def attempt(*args, **kwargs):
+    schedule.publisher.SHADOW_LOGGER.info("fixture shadow status")
+    schedule.publisher.LOGGER.info("unrelated publisher info")
+    stop.set()
+
+stop = schedule.Event()
+with (patch.dict(schedule.os.environ, {"PUBLISH_SCHEDULE_ENABLED": "1", "PUBLISH_SCHEDULE_MODE": "guarded"}),
+      patch.object(schedule, "Event", return_value=stop),
+      patch.object(schedule.publisher, "load_configuration"), patch.object(schedule, "attempt", attempt)):
+    schedule.main()
+"""
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                text=True, timeout=10, check=True)
+        self.assertIn("fixture shadow status", result.stderr)
+        self.assertNotIn("unrelated publisher info", result.stderr)
+
     def test_readback_failure_records_context_without_private_exception_text(self):
         private_url = "https://fixture.test/c/?token=do-not-log-this"
         errors = (

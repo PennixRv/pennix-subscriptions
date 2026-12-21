@@ -231,6 +231,18 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(report["backup_entry_exit"]["Dasho:1/Pokemon:1"], ["unknown", "unknown"])
                 self.assertEqual(report["backup_entry_exit"]["Dasho:1/Liangxin:1"], ["different", "unknown"])
                 self.assertFalse(any(identity in str(report) for identity in ids.values()))
+                with (patch.object(publisher.stability_shadow, "suggested_order",
+                                   side_effect=ValueError("private fixture reference")),
+                      self.assertLogs(publisher.SHADOW_LOGGER, "WARNING") as errors):
+                    self.assertEqual(guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test",
+                                                 now, priority=observed_priority, shadow_sample=(now, shadow),
+                                                 **options), profiles)
+                self.assertIn("report_error", errors.output[0])
+                self.assertNotIn("private fixture reference", errors.output[0])
+                with (patch.object(publisher, "guarded_template", side_effect=ValueError("formal validation")),
+                      self.assertRaisesRegex(ValueError, "formal validation")):
+                    guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now,
+                                 priority=observed_priority, shadow_sample=(now, shadow), **options)
             for raw, wire in profiles.values():
                 result = publisher.guarded_at(raw, wire, now)
                 self.assertEqual(group(result, publisher.CHATGPT)["proxies"], expected)

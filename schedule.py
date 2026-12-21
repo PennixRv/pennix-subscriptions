@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import logging
 import os
 import signal
 from datetime import datetime, timedelta
@@ -107,6 +108,9 @@ def main():
     if mode not in {"legacy", "guarded"}:
         raise SystemExit("Invalid PUBLISH_SCHEDULE_MODE")
     guarded = mode == "guarded"
+    if guarded:
+        logging.basicConfig()
+        publisher.SHADOW_LOGGER.setLevel(logging.INFO)
     args = publisher.load_configuration(Path("/run/publisher/config.json"))
 
     def publish(slot):

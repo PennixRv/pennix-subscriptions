@@ -142,6 +142,7 @@ class ManagedHTTPSHandler(HTTPSHandler):
 MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect(), ManagedHTTPHandler(), ManagedHTTPSHandler())
 DOWNLOAD_HTTP = build_opener(ManagedHTTPHandler(), ManagedHTTPSHandler())
 LOGGER = logging.getLogger(__name__)
+SHADOW_LOGGER = LOGGER.getChild("shadow")
 SOURCE_SETTINGS = (
     'url, user_agent, request_headers, download_with_proxy, proxy_link, skip_tls_verify, '
     '"group", node_name_whitelist, node_name_blacklist, protocol_whitelist, protocol_blacklist, '
@@ -1360,6 +1361,30 @@ def chatgpt_source_priority(previous, comparison):
     return {"order": list(order), "reason": reason, "comparison": comparison}
 
 
+def report_chatgpt_shadow(sample, order, service_deadlines, identities, rates, paths, exit_round):
+    slot_ms, history = sample
+    try:
+        members, routes = {}, {}
+        for pool in order:
+            members[pool] = []
+            for index, node in enumerate(service_deadlines.get(pool, {}), 1):
+                label = f"{pool.removeprefix(CHATGPT + ' ')}:{index}"
+                identity = identities[node]
+                multiplier = rates[node][0] if pool == CHATGPT_SG else None
+                members[pool].append((label, identity, multiplier))
+                host = paths[node][0][0].get("server")
+                observed = exit_round.get(identity)
+                address = observed.exit_ip if observed and observed.result == "success" else None
+                # DNS alone does not show which address the probe reached.
+                routes[label] = (server_ip(host) if isinstance(host, str) else None, address)
+        report = stability_shadow.suggested_order(history, members, order, CHATGPT_SG, routes)
+        payload = json.dumps(report)
+    except (OSError, ValueError, TypeError):
+        SHADOW_LOGGER.warning("ChatGPT stability shadow slot_ms=%s report_error", slot_ms)
+    else:
+        SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s report=%s", slot_ms, payload)
+
+
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
                  preferred_order=None, orders=None, rates=None, released=(),
@@ -1431,6 +1456,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     download.sort(key=lambda row: (row[0], -row[1], row[2]))
     config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin, managed=True), [])
     service_deadlines = {}
+    shadow_inputs = None
     test = {"url": CLIENT_HEALTH_URL, "interval": 300, "lazy": False, "expected-status": 204}
     auto_groups = []
 
@@ -1551,24 +1577,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 order = [*priority["order"], CHATGPT_DASHO]
                 pools.sort(key=order.index)
                 if shadow_sample is not None:
-                    slot_ms, history = shadow_sample
-                    members, routes = {}, {}
-                    for pool in order:
-                        members[pool] = []
-                        for index, node in enumerate(service_deadlines.get(pool, {}), 1):
-                            label = f"{pool.removeprefix(CHATGPT + ' ')}:{index}"
-                            identity = identities[node]
-                            multiplier = rates[node][0] if pool == CHATGPT_SG else None
-                            members[pool].append((label, identity, multiplier))
-                            entry = paths[node][0][0]
-                            exit_observation = exit_round.get(identity)
-                            address = (exit_observation.exit_ip if exit_observation
-                                       and exit_observation.result == "success" else None)
-                            # An A record does not identify which address the probe actually reached.
-                            host = entry.get("server")
-                            routes[label] = (server_ip(host) if isinstance(host, str) else None, address)
-                    report = stability_shadow.suggested_order(history, members, order, CHATGPT_SG, routes)
-                    LOGGER.info("ChatGPT stability shadow slot_ms=%s report=%s", slot_ms, json.dumps(report))
+                    shadow_inputs = order, service_deadlines
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
         elif name == TELEGRAM_GROUP:
             members = {node: expiry for _, _, node, expiry, rate in download if rate >= 2 * 1024**2}
@@ -1609,11 +1618,14 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         for group in profiles[PHONE]["proxy-groups"]:
             if "interval" in group:
                 group["interval"] = 120 if group["interval"] == 60 else 600
-    return {
+    result = {
         kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names,
                                chatgpt_priority=priority["order"] if priority is not None else None)
         for kind, profile in profiles.items()
     }
+    if shadow_inputs is not None:
+        report_chatgpt_shadow(shadow_sample, *shadow_inputs, identities, rates, paths, exit_round)
+    return result
 
 
 def epoch_ms():
@@ -2268,18 +2280,18 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
             slot_ms, status, history = stability_shadow.record_slot(
                 HOME / stability_shadow.FILENAME, scheduled_slot, rounds, paths.values(), policy, args.probes["health"])
         except OSError as error:
-            LOGGER.warning("ChatGPT stability shadow state_io_error errno=%s", error.errno)
+            SHADOW_LOGGER.warning("ChatGPT stability shadow state_io_error errno=%s", error.errno)
         except ValueError as error:
             reason = str(error)
             if reason not in {"incomparable_slot", "incomparable_policy", "invalid_state", "state_limit"}:
                 reason = "invalid_input"
-            LOGGER.warning("ChatGPT stability shadow %s", reason)
+            SHADOW_LOGGER.warning("ChatGPT stability shadow %s", reason)
         else:
-            LOGGER.info("ChatGPT stability shadow slot_ms=%s %s", slot_ms, status)
+            SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s %s", slot_ms, status)
             shadow_sample = slot_ms, history
     if not stable:
         if shadow_sample is not None:
-            LOGGER.info("ChatGPT stability shadow slot_ms=%s no_eligible_candidate", shadow_sample[0])
+            SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s no_eligible_candidate", shadow_sample[0])
         preparation_path.unlink()
         raise NativeUnlockPending("Completed preparation has no stable path; begin a fresh set of rounds")
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:

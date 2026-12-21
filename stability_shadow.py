@@ -18,6 +18,9 @@ RESULTS = ("pass", "fail", "unknown")
 POLICY_VERSION = 1
 PATH_ID = re.compile(r"[0-9a-f]{64}")
 POLICY_ID = re.compile(r"h[0-9a-f]{64}")
+MAX_PATHS = 512
+MAX_PAIRS = 16_384
+MAX_DETAILS = 32
 
 
 def unique_object(pairs):
@@ -94,6 +97,19 @@ def record_slot(path, slot, rounds, paths, policy, health_urls):
 
 def suggested_order(history, pools, groups, pokemon, routes):
     """Rank (report label, private identity, multiplier) rows without mutating formal pools."""
+    active = [pool for pool in groups if pools[pool]]
+    sizes = {pool: len(members) for pool, members in pools.items()}
+    if sum(sizes.values()) > MAX_PATHS:
+        return {"status": "comparison_budget_exceeded", "formal_groups": groups,
+                "formal_group_sizes": sizes, "comparable_slots": len(history)}
+    tiers = {pool: [[row[0] for row in tier] for _, tier in groupby(
+        members, key=lambda row: row[2] if pool == pokemon else None)] for pool, members in pools.items()}
+    pair_count = sum(len(tier) * (len(tier) - 1) // 2 for pool in tiers.values() for tier in pool)
+    pair_count += len(active) * (len(active) - 1) // 2
+    if len(history) >= 6 and pair_count > MAX_PAIRS:
+        return {"status": "comparison_budget_exceeded", "formal_groups": groups,
+                "formal_group_sizes": sizes, "comparable_slots": len(history), "planned_pairs": pair_count}
+
     counts, votes = {}, {}
     for members in pools.values():
         for label, identity, _ in members:
@@ -109,59 +125,72 @@ def suggested_order(history, pools, groups, pokemon, routes):
         return (((passed_a | failed_a) & (passed_b | failed_b)).bit_count(),
                 (passed_a & failed_b).bit_count(), (failed_a & passed_b).bit_count())
 
-    decisions = []
-    comparable_pairs = 0
+    decisions, head_comparisons = [], []
+    reasons = Counter()
+    details_used = 0
+    retained_example = {}
+    details_omitted = 0
 
     def explain(reason, pairs):
-        decisions.append({"reason": reason, "pairs": [
-            [a, b, *compare(a, b)] for a, b in pairs]})
+        nonlocal details_used, details_omitted
+        remaining = MAX_DETAILS - details_used
+        if remaining:
+            decisions.append({"reason": reason, "pairs": [
+                [a, b, *compare(a, b)] for a, b in pairs[:remaining]]})
+        details_used += min(remaining, len(pairs))
+        details_omitted += max(0, len(pairs) - remaining)
 
-    def rank(original, label):
-        nonlocal comparable_pairs
+    def rank(original, label, *, heads=False):
         if len(history) < 6 or len(original) < 2:
             return original
         edges = {item: set() for item in original}
+        blockers = {item: i for i, item in enumerate(original)}
         for x, y in combinations(original, 2):
             a, b = label(x), label(y)
             overlap, wins, losses = compare(a, b)
             if overlap < 3:
-                continue
-            comparable_pairs += 1
-            if wins >= 2 and not losses:
+                reason = "insufficient_overlap"
+            elif wins and losses:
+                reason = "reverse_conflict"
+            elif wins >= 2:
+                reason = "incumbent_strong_advantage"
                 edges[y].add(x)
-            elif losses >= 2 and not wins:
+            elif losses >= 2:
+                reason = "challenger_strong_advantage"
                 edges[x].add(y)
+                blockers[y] -= 1
+            else:
+                reason = "advantage_below_threshold"
+            reasons[reason] += 1
+            if heads:
+                head_comparisons.append({"reason": reason, "pairs": [[a, b, overlap, wins, losses]]})
+            elif reason in {"reverse_conflict", "insufficient_overlap", "advantage_below_threshold"}:
+                retained_example.setdefault(reason, [a, b, overlap, wins, losses])
         try:
             TopologicalSorter(edges).prepare()
         except CycleError as error:
             cycle = error.args[1]
+            reasons["cycle"] += 1
             explain("cycle", [(label(a), label(b)) for a, b in zip(cycle, cycle[1:])])
             return original
         remaining, ranked = list(original), []
         while remaining:
-            challengers = [item for i, item in enumerate(remaining)
-                           if i and all(item in edges[prior] for prior in remaining[:i])]
-            if challengers:
-                winners = [item for item in challengers if all(
-                    other == item or item in edges[other] for other in challengers)]
-                if len(winners) != 1:
-                    explain("conflict", [(label(a), label(b)) for a, b in combinations(challengers, 2)])
-                    return ranked + remaining
-                selected = winners[0]
-                explain("strong_advantage", [(label(selected), label(a))
-                                             for a in remaining[:remaining.index(selected)]])
-            else:
-                selected = remaining[0]
+            # The last unblocked member has beaten every preceding member, including any other challenger.
+            index = next(i for i in range(len(remaining) - 1, -1, -1) if blockers[remaining[i]] == 0)
+            selected = remaining.pop(index)
+            if index:
+                explain("strong_advantage", [(label(selected), label(a)) for a in remaining[:index]])
+                reasons["promoted"] += 1
+            for item in remaining[index:]:
+                if item not in edges[selected]:
+                    blockers[item] -= 1
             ranked.append(selected)
-            remaining.remove(selected)
         return ranked
 
     formal = {pool: [label for label, _, _ in members] for pool, members in pools.items()}
-    proposed = dict(formal)
-    for pool, members in pools.items():
-        proposed[pool] = [label for _, tier in groupby(members, key=lambda row: row[2] if pool == pokemon else None)
-                          for label in rank([row[0] for row in tier], lambda name: name)]
-    group_order = rank([pool for pool in groups if proposed[pool]], lambda pool: proposed[pool][0])
+    proposed = {pool: [label for tier in partitions for label in rank(tier, lambda name: name)]
+                for pool, partitions in tiers.items()}
+    group_order = rank(active, lambda pool: proposed[pool][0], heads=True)
     # Entry and exit evidence are separate; neither implies different operators.
     distinct = {}
     heads = [proposed[group][0] for group in group_order]
@@ -173,8 +202,11 @@ def suggested_order(history, pools, groups, pokemon, routes):
             "unknown" if x is None or y is None else "shared" if x == y else "different"
             for x, y in zip(routes[a], routes[b], strict=True)]
     status = ("no_eligible_candidate" if not group_order else "insufficient_slots" if len(history) < 6
-              else "evaluated" if decisions else "no_strong_advantage" if comparable_pairs
+              else "evaluated" if reasons["promoted"] or reasons["cycle"]
+              else "no_strong_advantage" if pair_count > reasons["insufficient_overlap"]
               else "insufficient_overlap")
     return {"status": status, "comparable_slots": len(history), "formal_groups": groups,
             "suggested_groups": group_order, "formal_members": formal, "suggested_members": proposed,
-            "counts": counts, "comparisons": decisions, "backup_entry_exit": distinct}
+            "counts": counts, "comparisons": decisions, "group_comparisons": head_comparisons,
+            "pair_reasons": dict(reasons), "within_group_retained_examples": retained_example,
+            "comparison_details_omitted": details_omitted, "backup_entry_exit": distinct}
