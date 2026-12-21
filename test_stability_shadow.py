@@ -61,6 +61,27 @@ class ShadowStateTest(unittest.TestCase):
             self.record()
         self.assertFalse(self.path.exists())
 
+    def test_manual_receipt_requires_confirmation_and_does_not_enter_natural_history(self):
+        self.record()
+        natural = self.path.read_bytes()
+        manual = self.path.with_name(shadow.MANUAL_FILENAME)
+        rounds = [{"round": i, "outage": False, "health_urls": ["a", "b"],
+                   "health_controls": ["a", "b"],
+                   "records": [{"identity": self.ids[0], "result": "success"}]} for i in (1, 2, 3)]
+        confirm = {"round": 3, "batch": "rules"}
+        args = (3, "rules", rounds, self.ids, self.policy, ["a", "b"])
+        with self.assertRaisesRegex(ValueError, "manual_confirmation_mismatch"):
+            shadow.record_manual(manual, confirm | {"round": 2}, *args)
+        self.assertFalse(manual.exists())
+        self.assertEqual(shadow.record_manual(manual, confirm, *args), "recorded")
+        self.assertEqual(shadow.record_manual(manual, confirm, *args), "already_recorded")
+        receipt = json.loads(manual.read_bytes())
+        self.assertEqual(receipt["results"][self.ids[0]], "pass")
+        with self.assertRaisesRegex(ValueError, "manual_confirmation_conflict"):
+            shadow.record_manual(manual, confirm, *args[:-2], self.other, args[-1])
+        self.assertEqual(json.loads(manual.read_bytes()), receipt)
+        self.assertEqual(self.path.read_bytes(), natural)
+
 
 class ShadowOrderTest(unittest.TestCase):
     def report(self, series, *, pools=None):
@@ -129,14 +150,16 @@ class ShadowOrderTest(unittest.TestCase):
         self.assertNotIn("suggested_members", report)
         self.assertEqual(len(pools["Pokemon"]), 80)
 
-    def test_pokemon_multiplier_is_a_boundary_but_uses_suggested_head(self):
+    def test_pokemon_multiplier_boundary_and_formal_first_members(self):
         pools = {"Pokemon": [("P:1", "a", 1), ("P:2", "b", 1), ("P:3", "c", 2)],
                  "Liangxin": [("L:1", "l", None)], "Dasho": []}
-        series = {"a": ["fail", "fail", "pass"] * 2, "b": ["pass", "pass", "pass"] * 2,
-                  "c": ["pass", "pass", "pass"] * 2, "l": ["pass", "pass", "fail"] * 2}
-        # b dominates a and l; c cannot leave its own multiplier tier.
+        series = {"a": ["fail", "fail", "pass"] * 2, "b": ["pass"] * 6,
+                  "c": ["pass"] * 6, "l": ["pass"] * 6}
         report = self.report(series, pools=pools)
         self.assertEqual(report["suggested_members"]["Pokemon"], ["P:2", "P:1", "P:3"])
-        self.assertEqual(report["suggested_groups"], ["Pokemon", "Liangxin"])
+        self.assertEqual(report["suggested_groups"], ["Liangxin", "Pokemon"])
         self.assertEqual(report["formal_groups"], list(pools))
+        self.assertEqual(report["group_comparisons"][0]["pairs"], [["P:1", "L:1", 6, 0, 4]])
+        self.assertIn("P:1/L:1", report["backup_entry_exit"])
+        self.assertNotIn("P:2/L:1", report["backup_entry_exit"])
         self.assertTrue(any(pair[:2] == ["P:2", "P:1"] for d in report["comparisons"] for pair in d["pairs"]))

@@ -28,6 +28,7 @@ from node_probe import (
     sample_speed,
     speed_band,
     speed_evidence,
+    supplement_chatgpt,
     validate_settings,
     verified_ipv4_proxies,
 )
@@ -50,6 +51,44 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_chatgpt_supplement_budgets_twenty_four_attempts_without_admitting_backup_only(self):
+        controls = ["https://ordinary1.test/", "https://ordinary2.test/"]
+        common, backup = "https://common.test/", "https://backup.test/"
+        settings = {"health": controls, "chatgpt": {"common": common, "backup": backup},
+                    "timeout": 6, "concurrency": 8}
+        paths = {f"{s}{i}": ([NODE], f"{s}{i}") for s in ("D", "L", "Pokemon") for i in range(4)}
+        ready = {s: [f"{s}{i}" for i in range(4)] for s in ("D", "L", "Pokemon")}
+        for after_failed in (False, True):
+            rows = {i: {"states": dict.fromkeys(controls, "success"), "client_ready": [],
+                        "client_checks": {common: ("http_403", None)}} for i in paths}
+            observations = []
+            for i in paths:
+                country = "US" if i.startswith("D") else "SG"
+                observations.extend([Observation(i, "health", 10, 10, "success"),
+                                     Observation(i, "exit", 10, 10, "success", country,
+                                                 exit_checks=dict.fromkeys(("trace", "json"), country))])
+            calls = []
+
+            def request(url, port, timeout, *, method):
+                calls.append((url, port, method))
+                reply = Download(b"")
+                reply.status = (403 if (port == "D0" and url == common
+                                        or after_failed and port is None and len(calls) >= 21) else 204)
+                return nullcontext(reply)
+
+            with (patch("node_probe.core_tunnel", side_effect=lambda cfg: nullcontext(cfg["rules"][0][6:])),
+                  patch("node_probe.response", side_effect=request)):
+                supplement_chatgpt(paths, settings, rows, observations, ready, 60)
+            if not after_failed:
+                self.assertEqual(len(calls), 24)
+                self.assertEqual({port for _, port, _ in calls if port is not None},
+                                 {"D0", "L0", "Pokemon0", "D1", "L1", "Pokemon1", "D2", "L2"})
+                self.assertEqual(rows["L0"]["client_ready"], [common])
+                self.assertEqual(rows["D0"]["chatgpt_backup"][0], "success")
+            else:
+                self.assertTrue(all(not value["client_ready"] for value in rows.values()))
+            self.assertFalse(rows["D0"]["client_ready"])
+
     def test_address_resolution_timeout_waits_for_worker_exit(self):
         with TemporaryDirectory() as temporary:
             worker = Path(temporary) / "resolver"
