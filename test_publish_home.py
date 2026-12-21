@@ -228,8 +228,9 @@ class ProfileTest(unittest.TestCase):
                 report = json.loads(next(line.split(" report=", 1)[1] for line in captured.output
                                          if " report=" in line))
                 self.assertEqual(report["suggested_groups"][0], dasho)
-                self.assertEqual(report["backup_entry_exit"]["Dasho:1/Pokemon:1"], ["unknown", "unknown"])
-                self.assertEqual(report["backup_entry_exit"]["Dasho:1/Liangxin:1"], ["different", "unknown"])
+                self.assertEqual(report["formal_groups"], expected)
+                self.assertEqual(report["backup_entry_exit"]["Pokemon:1/Dasho:1"], ["unknown", "unknown"])
+                self.assertEqual(report["backup_entry_exit"]["Liangxin:1/Dasho:1"], ["different", "unknown"])
                 self.assertFalse(any(identity in str(report) for identity in ids.values()))
                 with (patch.object(publisher.stability_shadow, "suggested_order",
                                    side_effect=ValueError("private fixture reference")),
@@ -268,6 +269,40 @@ class ProfileTest(unittest.TestCase):
                 row["latency_ms"] = 90
         endpoints[ids[pokemon["name"]]]["client_checks"][health] = ("success", .12)
         self.assertEqual(render(liangxin_first, [*priority_pools, dasho])["reason"], "pokemon-leads-both")
+
+        common = "https://common.fixture.test/check"
+        dedicated = deepcopy(state)
+        for row in dedicated["health_endpoints"].values():
+            row["client_ready"].append(common)
+            row["client_checks"][common] = ("success", .15)
+        fixed = {}
+        steady = dict.fromkeys(ids.values(), now + HOUR)
+        common_options = dict(full_names=True, stable=steady, previous_priority=liangxin_first,
+                              rates={pokemon["name"]: (publisher.Decimal("1"), False)})
+        primary_body = guarded_pair(rule_bundle(), nodes, dedicated, "home.test", "https://geo.home.test",
+                                    now, priority=fixed, chatgpt_health_url=common, **common_options)
+        self.assertEqual(fixed["order"], list(priority_pools[::-1]))
+        self.assertEqual(fixed["comparison"], {})
+        for raw, wire in primary_body.values():
+            self.assertEqual(group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT)["url"], common)
+
+        # A missing HEAD/unknown business result cannot extend an old deadline or undo a known denial.
+        unknown = dedicated | {"records": [item for item in dedicated["records"] if item["metric"] != "openai"]}
+        held = {priority_pools[0]: {ids[pokemon["name"]]: now + 1000},
+                priority_pools[1]: {ids[OTHER["name"]]: now + 1000},
+                dasho: {ids[NODE["name"]]: now + 1000}}
+        for denied in ((), (OTHER["name"],)):
+            fallback = guarded_pair(rule_bundle(), nodes, unknown, "home.test", "https://geo.home.test",
+                                    now, priority={}, chatgpt_health_url=health, retain_chatgpt=held,
+                                    denied_chatgpt=denied, **common_options)
+            for raw, wire in fallback.values():
+                body = publisher.guarded_at(raw, wire, now)
+                self.assertEqual(group(body, publisher.CHATGPT)["url"], health)
+                self.assertEqual(group(body, publisher.CHATGPT)["proxies"],
+                                 [*priority_pools[::-1], dasho] if not denied else [priority_pools[0], dasho])
+                self.assertEqual(group(publisher.guarded_at(raw, wire, now + 1000), publisher.CHATGPT)["proxies"],
+                                 ["REJECT"])
+
         for row in records:
             if row["metric"] == "exit" and row["identity"] == ids[OTHER["name"]]:
                 row["exit_checks"] = {"trace": "SG", "json": "US"}
@@ -311,6 +346,16 @@ class ProfileTest(unittest.TestCase):
                 result = publisher.native_ai_observations([node], {"p": node["name"]}, {"p": base | delta},
                                                          now, batch=receipt, exits={identity: exit_ip})
                 self.assertEqual([item.metric for item in result], ["openai"] * expected)
+
+        for status, expected in (("unknown", set()), ("error", set()), ("restricted", {node["name"]})):
+            denials = set()
+            sample = base | {"delay_time": 900, "unlock_summary": json.dumps(
+                {"providers": [{"provider": "openai", "status": status, "region": "SG"}]})}
+            with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+                self.assertEqual(publisher.native_ai_observations(
+                    [node], {"p": node["name"]}, {"p": sample}, now, batch=receipt,
+                    chatgpt_denied=denials), [])
+            self.assertEqual(denials, expected)
 
     def test_pokemon_native_job_must_bind_full_source_and_preserve_probe_settings(self):
         cycle = datetime(2026, 12, 17, 10, tzinfo=UTC)

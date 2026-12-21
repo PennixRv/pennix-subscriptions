@@ -1,4 +1,4 @@
-"""Private natural-slot observations and read-only ChatGPT ordering suggestions."""
+"""Private release observations and read-only ChatGPT ordering suggestions."""
 
 import json
 import re
@@ -10,6 +10,7 @@ from qualification import HOUR
 from state import write_state
 
 FILENAME = "chatgpt-stability-shadow.json"
+MANUAL_FILENAME = "chatgpt-stability-manual.json"
 MAX_BYTES = 2 * 1024 * 1024
 MAX_SLOTS = 12
 WINDOW = 7 * 24 * HOUR
@@ -59,6 +60,40 @@ def read_slots(path):
     return document["slots"]
 
 
+def path_results(rounds, paths, health_urls):
+    controlled = all(row["outage"] is False and row["health_urls"] == health_urls
+                     and row["health_controls"] == health_urls for row in rounds)
+    observations = [{item["identity"]: item["result"] for item in row["records"]} for row in rounds]
+    results = {}
+    for identity in sorted(set(paths)):
+        votes = [row.get(identity, "unknown") for row in observations]
+        results[identity] = ("unknown" if not controlled or "unknown" in votes
+                             else "fail" if "failed" in votes else "pass")
+    return results
+
+
+def record_manual(path, confirmed, round_number, batch, rounds, paths, policy, health_urls):
+    """Record the confirmed manual round in a separate file; rankings never read it."""
+    if (len(rounds) != 3 or rounds[-1]["round"] != round_number
+            or (confirmed["round"], confirmed["batch"]) != (round_number, batch)):
+        raise ValueError("manual_confirmation_mismatch")
+    record = {"version": 1, "round": round_number, "batch": batch, "probe_policy": policy,
+              "results": path_results(rounds, paths, health_urls)}
+    try:
+        with path.open("rb") as stream:
+            previous = json.loads(stream.read(MAX_BYTES + 1))
+    except FileNotFoundError:
+        previous = None
+    if previous == record:
+        return "already_recorded"
+    if previous is not None and previous["round"] >= round_number:
+        raise ValueError("manual_confirmation_conflict")
+    if len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > MAX_BYTES:
+        raise ValueError("state_limit")
+    write_state(path, record)
+    return "recorded"
+
+
 def record_slot(path, slot, rounds, paths, policy, health_urls):
     if slot.utcoffset() is None:
         raise ValueError("incomparable_slot")
@@ -75,15 +110,8 @@ def record_slot(path, slot, rounds, paths, policy, health_urls):
     else:
         if slots and slots[-1]["slot_ms"] > slot_ms:
             raise ValueError("incomparable_slot")
-        controlled = all(row["outage"] is False and row["health_urls"] == health_urls
-                         and row["health_controls"] == health_urls for row in rounds)
-        observations = [{item["identity"]: item["result"] for item in row["records"]} for row in rounds]
-        results = {}
-        for identity in sorted(set(paths)):
-            votes = [row.get(identity, "unknown") for row in observations]
-            results[identity] = ("unknown" if not controlled or "unknown" in votes
-                                 else "fail" if "failed" in votes else "pass")
-        slots = [*slots, {"slot_ms": slot_ms, "probe_policy": policy, "results": results}]
+        slots = [*slots, {"slot_ms": slot_ms, "probe_policy": policy,
+                          "results": path_results(rounds, paths, health_urls)}]
         slots = [row for row in slots if slot_ms - WINDOW <= row["slot_ms"]][-MAX_SLOTS:]
         document = {"version": 1, "slots": slots}
         if len(json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > MAX_BYTES:
@@ -190,12 +218,12 @@ def suggested_order(history, pools, groups, pokemon, routes):
     formal = {pool: [label for label, _, _ in members] for pool, members in pools.items()}
     proposed = {pool: [label for tier in partitions for label in rank(tier, lambda name: name)]
                 for pool, partitions in tiers.items()}
-    group_order = rank(active, lambda pool: proposed[pool][0], heads=True)
+    group_order = rank(active, lambda pool: formal[pool][0], heads=True)
     # Entry and exit evidence are separate; neither implies different operators.
     distinct = {}
-    heads = [proposed[group][0] for group in group_order]
+    heads = [formal[group][0] for group in active]
     pairs = [*combinations(heads, 2)]
-    for members in proposed.values():
+    for members in formal.values():
         pairs.extend((members[0], backup) for backup in members[1:])
     for a, b in pairs:
         distinct[f"{a}/{b}"] = [

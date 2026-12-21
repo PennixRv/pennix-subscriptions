@@ -20,6 +20,10 @@ python3 smoke_compose.py
 - `PUBLISHER_STATE` 必须接续在用编号、分享登记与锁。发布器得以写入自身状态和私有校验暂存区，规则、数据库、模板、配置和密钥只读。不要增加 Docker socket 或为了规避 SQLite WAL 不可读而将数据库改为可写。故障时保留状态以便核对，禁止把暂存区或节点配置上传为 CI 工件。
 - `PUBLISH_SCHEDULE_ENABLED=0` 为默认。旧发布任务停止、原生分享回读且隔离演练通过后，才启用自动调度。`PUBLISH_SCHEDULE_MODE=legacy` 按上海时间每小时 `05`、`35` 分运行；`guarded` 在 `00:05`、`06:05`、`12:05`、`18:05` 开始等待本时段的原生检测。`native_unlock_job` 指向两个必需来源更新后的定时普查；Pokemon 使用单独的任务。等待完成回执时每 5 分钟检查一次；其他失败或源降级按 30 分钟间隔重试。只有 Pokemon 缺席而两必需来源合规发布时，当槽记为两源成功，不为补齐第三源重跑。待结事务存在时停止调度写入。两种模式都不补跑积压时段，也不会相互回退。手动运行和调度使用同一 `.publish.lock`。
 
+### ChatGPT 专组测速
+
+既有三源受保护部署可在私有配置的 `probes.chatgpt` 中设置 `primary`、`backup`、`common`。三个值均为 HTTPS 地址；首版 `primary` 和 `common` 使用同一地址，`backup` 使用与普通对照及主点独立的服务。未设置时沿用旧口径。设置后，只有 ChatGPT 父子组使用 `common`，依 `HEAD 204` 判断；发布器在预算内用 `backup` 为同一路径补证。备点成功不能代替共同地址、当期 OpenAI 资格或地区证据。共同地址失去对照时，旧成员仅能在原期限、原地址与原顺序内裁剪续供；无可靠旧确认时专组拒绝，不影响普通订阅。
+
 ### 同一局域网内的正式 HTTPS 验真
 
 部署目录使用一份 `docker-compose.yml` 和私有 `.env`。按示例填写网桥子网、静态地址、主机出站 IPv4 和两个 DNS 服务器；守卫后端默认使用 SublinkPro 的网桥地址。将 `SUBSCRIPTION_HOST`、`RULES_HOST` 和 `PUBLISHER_INGRESS_IP` 设为正式域名及反代的局域网地址，确认原端口、证书及路径可用。启用下载守卫时在 `.env` 设置 `COMPOSE_PROFILES=download-guard`：

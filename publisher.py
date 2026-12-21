@@ -207,9 +207,12 @@ def load_configuration(path):
             or len(pokemon["job"]) > 128 or pokemon["job"] == job):
         raise ValueError("Invalid guarded Pokemon source and job")
     POKEMON = pokemon
+    probes = validate_settings(config["probes"]) if "probes" in config else None
+    if probes and "chatgpt" in probes and not POKEMON:
+        raise ValueError("ChatGPT dedicated probes require the guarded three-source publisher")
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
                               verify_origin=config["verify_origin"], guard_downloads=guard_downloads,
-                              probes=validate_settings(config["probes"]) if "probes" in config else None)
+                              probes=probes)
 
 
 @contextmanager
@@ -884,10 +887,12 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
 
 
 def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None,
-                           dasho_full_census=True, liangxin_full_census=False, diagnostics=None):
+                           dasho_full_census=True, liangxin_full_census=False, diagnostics=None,
+                           chatgpt_denied=None, prospective=False):
     paths = explicit_paths(proxies)
     exits = exits or {}
     latest = {}
+    verdicts = {}
     for source, name in aliases.items():
         row = members[source]
         expiry = age_window(row["unlock_check_at"], now)
@@ -919,10 +924,19 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 category = status if status in ("unknown", "error", "partial", "restricted", "unavailable") else "unknown"
                 counts = diagnostics.setdefault(row.get("source", "unknown"), {}).setdefault(provider, {})
                 counts[category] = counts.get(category, 0) + 1
+            region = result.get("region")
+            region = region.strip().upper() if isinstance(region, str) else None
+            if chatgpt_denied is not None and provider == "openai" and receipt is not None:
+                required = "SG" if name.startswith(("L|", "Pokemon|")) else "US"
+                explicit = status in ("restricted", "unavailable")
+                available = status == "available" and re.fullmatch(r"[A-Z]{2}", region or "")
+                if explicit or available:
+                    verdicts[name] = max(verdicts.get(name, (0, False)),
+                                         (expiry, explicit or region != required))
             if optional:
                 latency_at = native_time(row["latency_check_at"])
                 latency = row["delay_time"]
-                if (receipt is None or not observed or observed != row["landing_ip"]
+                if (receipt is None or (not prospective and (not observed or observed != row["landing_ip"]))
                         or row["delay_status"] != "success" or type(latency) not in (int, float)
                         or not 0 < latency < 500 or latency_at is None
                         or not receipt[1] <= latency_at <= receipt[2]):
@@ -933,8 +947,6 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             if (receipt is not None and observed and row["landing_ip"] and observed != row["landing_ip"]
                     and not (dasho_openai or liangxin_openai)):
                 continue
-            region = result.get("region")
-            region = region.strip().upper() if isinstance(region, str) else None
             if dasho_openai or liangxin_openai:
                 latency_at = native_time(row["latency_check_at"])
                 latency = row["delay_time"]
@@ -959,6 +971,8 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 latest[key] = item
             elif stamp == prior.observed_at and item != prior:
                 latest[key] = Observation(identity, provider, stamp, stamp, "failed", native_name=name)
+    if chatgpt_denied is not None:
+        chatgpt_denied.update(name for name, (_, denied) in verdicts.items() if denied)
     return list(latest.values())
 
 
@@ -1388,7 +1402,8 @@ def report_chatgpt_shadow(sample, order, service_deadlines, identities, rates, p
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
                  preferred_order=None, orders=None, rates=None, released=(),
-                 priority=None, previous_priority=None, shadow_sample=None):
+                 priority=None, previous_priority=None, shadow_sample=None, chatgpt_health_url=None,
+                 retain_chatgpt=None, denied_chatgpt=()):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -1409,12 +1424,15 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     ordinary = {name: expiry for name, expiry in ordinary.items()
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
     blocked = {identity for identity, row in (withdrawals or {}).items() if row["state"] == "withdrawn"}
+    retained_pokemon = (retain_chatgpt or {}).get(CHATGPT_SG, {})
     if full_names:
         rates = rates or {}
-        ordinary = {name: (min(expiry, businesses["openai"][name]) if name in pokemon_names else expiry)
+        ordinary = {name: (min(expiry, businesses["openai"].get(name, retained_pokemon.get(identities[name])))
+                           if name in pokemon_names else expiry)
                     for name, expiry in ordinary.items()
                     if name not in pokemon_paths or (name in pokemon_names and len(paths[name][0]) == 1
-                        and name in businesses["openai"] and identities[name] not in blocked
+                        and (name in businesses["openai"] or identities[name] in retained_pokemon)
+                        and name not in denied_chatgpt and identities[name] not in blocked
                         and rates.get(name) is not None)}
     nodes = [node for node in proxies if node["name"] in ordinary]
     fresh_nodes = set(ordinary) & set(fresh)
@@ -1427,6 +1445,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     regions = {name: exit_region(exit_round.get(identities[name]), (region_hints or {}).get(name))
                for name in ordinary}
     health_endpoints = observations.get("health_endpoints", {})
+    head_target = chatgpt_health_url or CLIENT_HEALTH_URL
 
     def dasho_verified(name):
         identity = identities[name]
@@ -1436,12 +1455,12 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 and exit_evidence.exit_country == "US"
                 and len(row.get("states", {})) == 2
                 and set(row["states"].values()) == {"success"}
-                and CLIENT_HEALTH_URL in row.get("client_ready", ()))
+                and head_target in row.get("client_ready", ()))
 
     def head_ms(name):
         row = health_endpoints.get(identities[name], {})
-        status, seconds = row.get("client_checks", {}).get(CLIENT_HEALTH_URL, (None, None))
-        if status == "timeout":
+        status, seconds = row.get("client_checks", {}).get(head_target, (None, None))
+        if chatgpt_health_url is None and status == "timeout":
             status, seconds = row.get("client_retry", (None, None))
         return seconds * 1000 if status == "success" and type(seconds) in (int, float) and 0 < seconds else None
 
@@ -1458,12 +1477,14 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     service_deadlines = {}
     shadow_inputs = None
     test = {"url": CLIENT_HEALTH_URL, "interval": 300, "lazy": False, "expected-status": 204}
+    chatgpt_test = test if chatgpt_health_url is None else {**test, "url": chatgpt_health_url}
     auto_groups = []
 
-    def test_pool(name, members, kind="url-test"):
+    def test_pool(name, members, kind="url-test", *, chatgpt=False):
         members = {node: min(expiry, ordinary[node]) for node, expiry in members.items()}
         service_deadlines[name] = members
-        pool = {"name": name, "type": kind, "proxies": list(members) or ["REJECT"], **test}
+        pool = {"name": name, "type": kind, "proxies": list(members) or ["REJECT"],
+                **(chatgpt_test if chatgpt else test)}
         if kind == "url-test":
             pool["tolerance"] = 50
         auto_groups.append(pool)
@@ -1527,24 +1548,39 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                         if node in members and node not in pokemon_paths and node.startswith(source + "|")}
             dasho_chatgpt = name == CHATGPT and full_names and source == "D"
             liangxin_chatgpt = name == CHATGPT and priority is not None and source == "L"
-            if dasho_chatgpt:
+            if retain_chatgpt is not None and name == CHATGPT:
+                eligible = retained_members(pool_name, source + "|")
+            elif dasho_chatgpt:
                 eligible = {node: expiry for node, expiry in eligible.items() if dasho_verified(node)}
                 for node in eligible:
                     if first_exit := health_endpoints[identities[node]].get("first_exit"):
                         eligible[node] = min(eligible[node], first_exit["observed_at"] + 12 * HOUR)
-            if liangxin_chatgpt:
+            if retain_chatgpt is None and liangxin_chatgpt:
                 eligible = {node: expiry for node, expiry in eligible.items()
                             if stable is not None and identities[node] in stable and len(paths[node][0]) == 1
                             and head_ms(node) is not None}
                 for node in eligible:
                     if first_exit := health_endpoints[identities[node]].get("first_exit"):
                         eligible[node] = min(eligible[node], first_exit["observed_at"] + 12 * HOUR)
-            if name == CHATGPT and full_names:
+            if name == CHATGPT and full_names and retain_chatgpt is None:
                 eligible = chatgpt_order(pool_name, eligible)
-            pools.append(test_pool(pool_name, eligible, "fallback" if dasho_chatgpt or liangxin_chatgpt else "url-test"))
+            pools.append(test_pool(pool_name, eligible, "fallback" if dasho_chatgpt or liangxin_chatgpt else "url-test",
+                                   chatgpt=name == CHATGPT))
             if source == "D":
                 auto_groups[-1].update(interval=60, **{"max-failed-times": 2})
         return pools
+
+    def retained_members(pool, prefix):
+        names = {identity: name for name, identity in identities.items()
+                 if name.startswith(prefix) and name in ordinary and identity not in blocked
+                 and name not in denied_chatgpt}
+        previous = retain_chatgpt.get(pool, {})
+        members = {names[identity]: expiry for identity, expiry in previous.items()
+                   if identity in names and expiry > now}
+        if orders is not None:
+            orders[POKEMON_ORDER_KEY if pool == CHATGPT_SG else CHATGPT_SOURCE_ORDER[pool]] = [
+                identities[name] for name in members]
+        return members
 
     roots = []
     special_fallback = [f"{DEFAULT} {SOURCE_LABELS[source]}" for source in ("D", "L")] if full_names else [DEFAULT]
@@ -1562,14 +1598,17 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                                               if value.rsplit("|", 1)[-1].isdigit() else 0, value))
                        if node in ordinary}
             if name == CHATGPT:
-                members = {n: expiry for n, expiry in members.items() if identities[n] not in blocked}
+                members = {n: expiry for n, expiry in members.items() if identities[n] not in blocked
+                           and n not in denied_chatgpt
+                           and (chatgpt_health_url is None or head_ms(n) is not None)}
             pools = source_pools(name, members)
             if name == CHATGPT and pokemon_names:
-                sg = chatgpt_order(CHATGPT_SG, {n: members[n] for n in members if n in pokemon_names})
-                pools.insert(0, test_pool(CHATGPT_SG, sg, "fallback"))
+                sg = (retained_members(CHATGPT_SG, "Pokemon|") if retain_chatgpt is not None else
+                      chatgpt_order(CHATGPT_SG, {n: members[n] for n in members if n in pokemon_names}))
+                pools.insert(0, test_pool(CHATGPT_SG, sg, "fallback", chatgpt=True))
             if name == CHATGPT and priority is not None:
                 comparison = {}
-                for pool in CHATGPT_PRIORITY:
+                for pool in () if chatgpt_health_url is not None else CHATGPT_PRIORITY:
                     first = next(iter(service_deadlines.get(pool, {})), None)
                     if first is not None and first in native_latencies and head_ms(first) is not None:
                         comparison[pool] = {"native_ms": native_latencies[first], "head_ms": head_ms(first)}
@@ -1578,7 +1617,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 pools.sort(key=order.index)
                 if shadow_sample is not None:
                     shadow_inputs = order, service_deadlines
-            group = {"name": name, "type": "fallback", "proxies": pools, **test}
+            group = {"name": name, "type": "fallback", "proxies": pools, **(chatgpt_test if name == CHATGPT else test)}
         elif name == TELEGRAM_GROUP:
             members = {node: expiry for _, _, node, expiry, rate in download if rate >= 2 * 1024**2}
             group = {"name": name, "type": "fallback",
@@ -2057,6 +2096,52 @@ def stability_binding(paths, sources, probes):
                                        for name, source in sorted(sources.items())]})
 
 
+def chatgpt_shadow_policy(probes):
+    parts = [stability_shadow.POLICY_VERSION, probes["health"], probes["timeout"]]
+    if "chatgpt" in probes:
+        parts.extend([probes["chatgpt"], probes["exit"], "HEAD", 204])
+    return snapshot_stamp(parts)
+
+
+def confirmed_chatgpt(release, now):
+    """All three old shipments must agree before any old credentials can be retained."""
+    old_url = release.get("chatgpt_health_url", CLIENT_HEALTH_URL)
+    try:
+        admission = json.loads((HOME / DOWNLOAD_ADMISSION).read_bytes())
+        if (admission["round"], admission["batch"]) != (release["round"], release["batch"]):
+            return old_url, {}
+        profiles = {(row["kind"]): row["wire"] for row in admission["profiles"].values()}
+        if set(profiles) != set(DOWNLOAD_PROFILES):
+            return old_url, {}
+        retained = None
+        for wire in profiles.values():
+            identities = explicit_paths(wire[0])
+            groups = {group["name"]: group for group in wire[1]}
+            if groups[CHATGPT]["url"] != old_url or groups[CHATGPT]["expected-status"] != 204:
+                return old_url, {}
+            current = {}
+            for pool in (*CHATGPT_PRIORITY, CHATGPT_DASHO):
+                if pool not in groups:
+                    continue
+                if groups[pool]["url"] != old_url or groups[pool]["expected-status"] != 204:
+                    return old_url, {}
+                members = {}
+                for name in groups[pool]["proxies"]:
+                    if name == "REJECT":
+                        continue
+                    expiry = min(wire[2][name], wire[3][pool][name])
+                    if expiry > now:
+                        members[identities[name][1]] = expiry
+                current[pool] = members
+            if retained is not None and ({pool: list(members.items()) for pool, members in retained.items()} !=
+                                         {pool: list(members.items()) for pool, members in current.items()}):
+                return old_url, {}
+            retained = current
+        return old_url, retained or {}
+    except (FileNotFoundError, KeyError, ValueError, TypeError, IndexError):
+        return old_url, {}
+
+
 def read_withdrawals():
     try:
         record = json.loads((HOME / WITHDRAWALS).read_bytes())
@@ -2147,6 +2232,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
         raise RuntimeError("Guarded preview requires private probe configuration")
     release = HOME / "guarded-release.json"
     previous_release = json.loads(release.read_bytes()) if release.exists() else {}
+    policy = args.probes.get("chatgpt")
     slot = native_after.isoformat() if native_after is not None else None
     preparation_path = HOME / "guarded-stability.json"
     preparation = json.loads(preparation_path.read_bytes()) if preparation_path.exists() else {}
@@ -2209,8 +2295,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
         verified_sources[source] = prior
     path = HOME / "guarded-observations.json"
     previous = json.loads(path.read_bytes()) if path.exists() else {}
-    # Exit results never carry into a later round; adding reflectors does not reset throughput rotation.
-    comparable = {key: value for key, value in args.probes.items() if key != "exit"}
+    # Dedicated HEAD results and exits do not carry between rounds or reset ordinary throughput rotation.
+    comparable = {key: value for key, value in args.probes.items() if key not in {"exit", "chatgpt"}}
     if "speed" in comparable:
         comparable["speed"] = {key: value for key, value in comparable["speed"].items()
                                if key != "retest_block_sha256"}
@@ -2238,15 +2324,31 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                       for row in rounds]
             observations = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
                 batch=batch_receipt, dasho_full_census=sources[SOURCES[0]]["chatgpt_full_census"],
-                liangxin_full_census=sources[SOURCES[1]]["chatgpt_full_census"])
+                liangxin_full_census=sources[SOURCES[1]]["chatgpt_full_census"],
+                **({"prospective": True} if policy else {}))
             ready = [item for item in observations if item.metric == "openai" and item.result == "success"
                      and item.identity in passes[0] and item.identity in passes[1]
                      and withdrawals["paths"].get(item.identity, {}).get("state") != "withdrawn"]
-            speed_filter["dasho_retry"] = (CLIENT_HEALTH_URL,
-                {item.identity for item in ready if item.native_name.startswith("D|")})
-            speed_filter["liangxin_retry"] = {item.identity for item in ready if item.native_name.startswith("L|")}
+            if policy:
+                previously = previous_release.get("chatgpt_order", {})
+                by_source = {}
+                for source, key in (("D", CHATGPT_SOURCE_ORDER[CHATGPT_DASHO]),
+                                    ("L", CHATGPT_SOURCE_ORDER[CHATGPT_LIANGXIN]), ("Pokemon", POKEMON_ORDER_KEY)):
+                    observed = {item.identity for item in ready if item.native_name.startswith(source + "|")}
+                    held = [identity for identity in previously.get(key, []) if identity in observed]
+                    by_source[source] = [*held, *sorted(observed - set(held))]
+                native_deadlines = [int((native_time(source["at"]) + NATIVE_MAX_AGE).timestamp() * 1000)
+                                    for source in sources.values()]
+                safe_until = min(rounds[0]["round"] + 12 * HOUR, *native_deadlines)
+                if scheduled_slot is not None:
+                    safe_until = min(safe_until, int(scheduled_slot.timestamp() * 1000) + 6 * HOUR)
+                speed_filter["chatgpt_retry"] = by_source, safe_until
+            else:
+                speed_filter["dasho_retry"] = (CLIENT_HEALTH_URL,
+                    {item.identity for item in ready if item.native_name.startswith("D|")})
+                speed_filter["liangxin_retry"] = {item.identity for item in ready if item.native_name.startswith("L|")}
         if POKEMON:
-            speed_filter["client_target"] = CLIENT_HEALTH_URL
+            speed_filter["client_target"] = policy["primary"] if policy else CLIENT_HEALTH_URL
         round_record = collect_round(proxies, args.probes, preparation.get("latest", previous),
                                      health_only=len(rounds) < 2, **speed_filter)
         round_record["finished"] = epoch_ms()
@@ -2276,9 +2378,9 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
     shadow_sample = None
     if POKEMON and scheduled_slot is not None:
         try:
-            policy = snapshot_stamp([stability_shadow.POLICY_VERSION, args.probes["health"], args.probes["timeout"]])
             slot_ms, status, history = stability_shadow.record_slot(
-                HOME / stability_shadow.FILENAME, scheduled_slot, rounds, paths.values(), policy, args.probes["health"])
+                HOME / stability_shadow.FILENAME, scheduled_slot, rounds, paths.values(),
+                chatgpt_shadow_policy(args.probes), args.probes["health"])
         except OSError as error:
             SHADOW_LOGGER.warning("ChatGPT stability shadow state_io_error errno=%s", error.errno)
         except ValueError as error:
@@ -2302,8 +2404,10 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
         census = {"dasho_full_census": sources[SOURCES[0]]["chatgpt_full_census"],
                   "liangxin_full_census": sources[SOURCES[1]]["chatgpt_full_census"]} if POKEMON else {}
         diagnostics["native_ai_non_available"] = {}
+        denied = set()
         native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
                                            batch=batch_receipt, exits=exits,
+                                           **({"chatgpt_denied": denied} if policy else {}),
                                            diagnostics=diagnostics["native_ai_non_available"], **census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         ordering = {}
@@ -2334,6 +2438,13 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                      "preferred_order": order, "orders": ordering,
                      "rates": pokemon_rates(aliases), "released": released, "priority": priority,
                      "previous_priority": previous_priority}
+            if policy:
+                common_ready = policy["common"] in round_record.get("client_health_controls", ())
+                effective_url = policy["common"]
+                if not common_ready:
+                    effective_url, extra["retain_chatgpt"] = confirmed_chatgpt(previous_release, epoch_ms())
+                extra.update(chatgpt_health_url=effective_url, denied_chatgpt=denied)
+                diagnostics["chatgpt_probe"] = "current" if common_ready else "retained"
             if shadow_sample is not None:
                 extra["shadow_sample"] = shadow_sample
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
@@ -2375,6 +2486,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                          chatgpt_rejoined=rejoined,
                          chatgpt_withdrawals=withdrawals["revision"], chatgpt_order=ordering,
                          chatgpt_priority=priority)
+        if policy:
+            candidate.update(chatgpt_health_url=effective_url, chatgpt_baseline_round=previous_release.get("round"))
     candidate["stability"] = {"version": 1, "input": binding, "paths": paths,
                               "rounds": rounds, "snapshots": snapshot_stamp(snapshots)}
     verify_stability(candidate, args)
@@ -2575,6 +2688,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             release_file = HOME / "guarded-release.json"
             confirmed = json.loads(release_file.read_bytes()) if release_file.exists() else {}
             decision = candidate["chatgpt_priority"]
+            if "chatgpt" in args.probes and (decision["comparison"]
+                                           or candidate["chatgpt_baseline_round"] != confirmed.get("round")):
+                raise RuntimeError("Confirmed ChatGPT baseline changed since the guarded preview")
             if chatgpt_source_priority(confirmed.get("chatgpt_priority", {}), decision["comparison"]) != decision:
                 raise RuntimeError("Confirmed ChatGPT source priority changed since the guarded preview")
         if not candidate.get("source_revision"):
@@ -2683,6 +2799,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",
                                     "chatgpt_order", "chatgpt_policy", "chatgpt_rejoined", "chatgpt_priority")})
+            if "chatgpt_health_url" in candidate:
+                release_record["chatgpt_health_url"] = candidate["chatgpt_health_url"]
         if download_guard:
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
                 raise RuntimeError("Rule batch changed before download admission")
