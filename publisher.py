@@ -94,13 +94,14 @@ DIRECT_GROUP = "全球直连"
 TELEGRAM_GROUP = "Telegram"
 DOWNLOAD_GROUP = "代理下载"
 APPLE_GROUP = "Apple"
-AI_SERVICE = {CHATGPT: "openai", "Gemini": "gemini"}
+AI_SERVICE = {CHATGPT: "openai"}
 AI = set(AI_SERVICE)
 LEGACY_DEFAULT = "🛡️ 默认代理"
 LEGACY_DIRECT = "🎯 全球直连"
 LEGACY_TELEGRAM = "💬 Telegram"
 LEGACY_AI = {"🤖 ChatGPT", "🤖 Claude", "🤖 Gemini"}
-ORDINARY_TARGETS = {APPLE_GROUP, "支付", "媒体", "游戏", "漏网之鱼", "即时通讯", "其他 AI"}
+# Confirmed older rule batches may still name the retired Gemini group.
+ORDINARY_TARGETS = {APPLE_GROUP, "Gemini", "支付", "媒体", "游戏", "漏网之鱼", "即时通讯", "其他 AI"}
 BUILTIN_TARGETS = {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
 NUMBER_TEXT = str.maketrans("0123456789-", "零一二三四五六七八九负")
 CLIENT_HEALTH_URL = "https://cp.cloudflare.com/generate_204"
@@ -913,8 +914,6 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             status = result.get("status")
             if diagnostics is not None and status != "available":
                 category = status if status in ("unknown", "error", "partial", "restricted", "unavailable") else "unknown"
-                if provider == "gemini" and status == "restricted" and result.get("reason") == "gemini_marker_missing":
-                    category = "marker_missing"
                 counts = diagnostics.setdefault(row.get("source", "unknown"), {}).setdefault(provider, {})
                 counts[category] = counts.get(category, 0) + 1
             if optional:
