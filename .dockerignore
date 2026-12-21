@@ -7,6 +7,7 @@
 !download_guard.py
 !source_fetch.py
 !state.py
+!stability_shadow.py
 !validation.py
 !home-managed.js
 !guarded-profile.js

@@ -34,11 +34,13 @@ from urllib.request import (
 )
 
 import yaml
+import stability_shadow
 
 from node_probe import (
     ENTRY_IPV4_HOURS,
     collect_round,
     explicit_paths,
+    server_ip,
     speed_evidence,
     validate_settings,
     verified_ipv4_proxies,
@@ -140,6 +142,7 @@ class ManagedHTTPSHandler(HTTPSHandler):
 MANAGEMENT_HTTP = build_opener(ProxyHandler({}), NoRedirect(), ManagedHTTPHandler(), ManagedHTTPSHandler())
 DOWNLOAD_HTTP = build_opener(ManagedHTTPHandler(), ManagedHTTPSHandler())
 LOGGER = logging.getLogger(__name__)
+SHADOW_LOGGER = LOGGER.getChild("shadow")
 SOURCE_SETTINGS = (
     'url, user_agent, request_headers, download_with_proxy, proxy_link, skip_tls_verify, '
     '"group", node_name_whitelist, node_name_blacklist, protocol_whitelist, protocol_blacklist, '
@@ -1358,10 +1361,34 @@ def chatgpt_source_priority(previous, comparison):
     return {"order": list(order), "reason": reason, "comparison": comparison}
 
 
+def report_chatgpt_shadow(sample, order, service_deadlines, identities, rates, paths, exit_round):
+    slot_ms, history = sample
+    try:
+        members, routes = {}, {}
+        for pool in order:
+            members[pool] = []
+            for index, node in enumerate(service_deadlines.get(pool, {}), 1):
+                label = f"{pool.removeprefix(CHATGPT + ' ')}:{index}"
+                identity = identities[node]
+                multiplier = rates[node][0] if pool == CHATGPT_SG else None
+                members[pool].append((label, identity, multiplier))
+                host = paths[node][0][0].get("server")
+                observed = exit_round.get(identity)
+                address = observed.exit_ip if observed and observed.result == "success" else None
+                # DNS alone does not show which address the probe reached.
+                routes[label] = (server_ip(host) if isinstance(host, str) else None, address)
+        report = stability_shadow.suggested_order(history, members, order, CHATGPT_SG, routes)
+        payload = json.dumps(report)
+    except (OSError, ValueError, TypeError):
+        SHADOW_LOGGER.warning("ChatGPT stability shadow slot_ms=%s report_error", slot_ms)
+    else:
+        SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s report=%s", slot_ms, payload)
+
+
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
                  preferred_order=None, orders=None, rates=None, released=(),
-                 priority=None, previous_priority=None):
+                 priority=None, previous_priority=None, shadow_sample=None):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -1429,6 +1456,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     download.sort(key=lambda row: (row[0], -row[1], row[2]))
     config = rendered_profile(candidate(bundle, nodes, {}, (), domain, geo_origin, managed=True), [])
     service_deadlines = {}
+    shadow_inputs = None
     test = {"url": CLIENT_HEALTH_URL, "interval": 300, "lazy": False, "expected-status": 204}
     auto_groups = []
 
@@ -1548,6 +1576,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 priority.update(chatgpt_source_priority(previous_priority or {}, comparison))
                 order = [*priority["order"], CHATGPT_DASHO]
                 pools.sort(key=order.index)
+                if shadow_sample is not None:
+                    shadow_inputs = order, service_deadlines
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
         elif name == TELEGRAM_GROUP:
             members = {node: expiry for _, _, node, expiry, rate in download if rate >= 2 * 1024**2}
@@ -1588,11 +1618,14 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         for group in profiles[PHONE]["proxy-groups"]:
             if "interval" in group:
                 group["interval"] = 120 if group["interval"] == 60 else 600
-    return {
+    result = {
         kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names,
                                chatgpt_priority=priority["order"] if priority is not None else None)
         for kind, profile in profiles.items()
     }
+    if shadow_inputs is not None:
+        report_chatgpt_shadow(shadow_sample, *shadow_inputs, identities, rates, paths, exit_round)
+    return result
 
 
 def epoch_ms():
@@ -2012,10 +2045,10 @@ def rule_snapshot(staging):
     return bundle, rule_dir.name
 
 
-def preview(args, *, native_after=None):
+def preview(args, *, native_after=None, scheduled_slot=None):
     if (HOME / "pending-release.json").exists():
         raise RuntimeError("Settle the pending native release before guarded preview")
-    return build_preview(args, native_after=native_after)
+    return build_preview(args, native_after=native_after, scheduled_slot=scheduled_slot)
 
 
 def stability_binding(paths, sources, probes):
@@ -2109,7 +2142,7 @@ def verify_stability(candidate, args):
         raise RuntimeError("A newer failed observation revoked guarded stability")
 
 
-def build_preview(args, *, native_after=None):
+def build_preview(args, *, native_after=None, scheduled_slot=None):
     if args.probes is None:
         raise RuntimeError("Guarded preview requires private probe configuration")
     release = HOME / "guarded-release.json"
@@ -2240,7 +2273,25 @@ def build_preview(args, *, native_after=None):
     if len(rounds) < 3:
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
     stable = stability_deadlines(rounds, epoch_ms(), args.probes["health"])
+    shadow_sample = None
+    if POKEMON and scheduled_slot is not None:
+        try:
+            policy = snapshot_stamp([stability_shadow.POLICY_VERSION, args.probes["health"], args.probes["timeout"]])
+            slot_ms, status, history = stability_shadow.record_slot(
+                HOME / stability_shadow.FILENAME, scheduled_slot, rounds, paths.values(), policy, args.probes["health"])
+        except OSError as error:
+            SHADOW_LOGGER.warning("ChatGPT stability shadow state_io_error errno=%s", error.errno)
+        except ValueError as error:
+            reason = str(error)
+            if reason not in {"incomparable_slot", "incomparable_policy", "invalid_state", "state_limit"}:
+                reason = "invalid_input"
+            SHADOW_LOGGER.warning("ChatGPT stability shadow %s", reason)
+        else:
+            SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s %s", slot_ms, status)
+            shadow_sample = slot_ms, history
     if not stable:
+        if shadow_sample is not None:
+            SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s no_eligible_candidate", shadow_sample[0])
         preparation_path.unlink()
         raise NativeUnlockPending("Completed preparation has no stable path; begin a fresh set of rounds")
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
@@ -2283,6 +2334,8 @@ def build_preview(args, *, native_after=None):
                      "preferred_order": order, "orders": ordering,
                      "rates": pokemon_rates(aliases), "released": released, "priority": priority,
                      "previous_priority": previous_priority}
+            if shadow_sample is not None:
+                extra["shadow_sample"] = shadow_sample
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
                                epoch_ms(), operators=source_operators(aliases),
                                region_hints=source_regions(aliases), stable=stable, **extra)
