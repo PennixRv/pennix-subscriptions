@@ -913,6 +913,8 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             status = result.get("status")
             if diagnostics is not None and status != "available":
                 category = status if status in ("unknown", "error", "partial", "restricted", "unavailable") else "unknown"
+                if provider == "gemini" and status == "restricted" and result.get("reason") == "gemini_marker_missing":
+                    category = "marker_missing"
                 counts = diagnostics.setdefault(row.get("source", "unknown"), {}).setdefault(provider, {})
                 counts[category] = counts.get(category, 0) + 1
             if optional:
@@ -1413,6 +1415,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     def head_ms(name):
         row = health_endpoints.get(identities[name], {})
         status, seconds = row.get("client_checks", {}).get(CLIENT_HEALTH_URL, (None, None))
+        if status == "timeout":
+            status, seconds = row.get("client_retry", (None, None))
         return seconds * 1000 if status == "success" and type(seconds) in (int, float) and 0 < seconds else None
 
     native_latencies = {item.native_name: item.latency_ms for item in records
@@ -1468,7 +1472,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                     entry, address = route(name)
                     endpoint = health_endpoints[identities[name]]
                     # One late or recovered HEAD is weaker evidence when choosing a new fallback.
-                    head = endpoint.get("client_checks", {}).get(CLIENT_HEALTH_URL, (None, None))[1]
+                    head = head_ms(name)
                     return (identities[name] in released,
                             (not address if pool == CHATGPT_DASHO else bool(endpoint.get("first_exit")))
                             or endpoint.get("client_retested", False),

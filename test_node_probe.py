@@ -334,23 +334,34 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(endpoints["recover"]["first_exit"]["observed_at"], 11)
         self.assertEqual([(r.identity, r.result) for r in records[3:]], [("recover", "success")])
 
-    def test_liangxin_retries_only_rate_limited_exit_with_successful_head(self):
+    def test_liangxin_retries_transient_head_and_exit_without_overturning_explicit_negatives(self):
         settings = {"health": ["a", "b"], "timeout": 5, "concurrency": 1, "exit": {}}
-        paths = {k: ([NODE], k) for k in ("rate_limited", "wrong_country", "no_head")}
-        endpoints = {k: {"client_checks": {"a": ("timeout", None) if k == "no_head" else ("success", .02)}}
-                     for k in paths}
-        records = [Observation(k, "exit", 10, 11, "unknown", country, exit_checks={
-            "trace": country, "json": "http_429"}) for k, country in
-            (("rate_limited", "SG"), ("wrong_country", "US"), ("no_head", "SG"))]
+        cases = (("rate_limited", "success", "unknown", "SG", "http_429"),
+                 ("both_transient", "timeout", "unknown", "SG", "http_429"),
+                 ("head_timeout", "timeout", "success", "SG", "SG"),
+                 ("wrong_country", "timeout", "unknown", "US", "http_429"),
+                 ("head_forbidden", "http_403", "unknown", "SG", "http_429"))
+        paths = {k: ([NODE], k) for k, *_ in cases}
+        endpoints = {k: {"client_checks": {"a": (head, .02 if head == "success" else None)},
+                         "client_ready": ["a"] if head == "success" else []}
+                     for k, head, *_ in cases}
+        records = [Observation(k, "exit", 10, 11, result, country,
+                               exit_checks={"trace": country, "json": reflected})
+                   for k, _, result, country, reflected in cases]
         with (patch("node_probe.sleep"),
               patch("node_probe.controlled_targets", return_value=settings["health"]),
               patch("node_probe.client_health_passes", return_value=True),
               patch("node_probe.core_tunnel", return_value=nullcontext(42)),
+              patch("node_probe.client_health", return_value=("success", .03)) as head,
               patch("node_probe.exit_probe", return_value=ExitProbe("success", "SG", None, {
                   "trace": "SG", "json": "SG"})) as exit_probe):
             retry_client_checks(paths, settings, 10, endpoints, records, "a", set(), set(paths))
-        exit_probe.assert_called_once_with({}, 42, 5)
-        self.assertEqual([(r.identity, r.result) for r in records[3:]], [("rate_limited", "success")])
+        self.assertEqual(head.call_count, 2)
+        self.assertEqual(exit_probe.call_count, 2)
+        self.assertEqual([(r.identity, r.result) for r in records[len(cases):]],
+                         [("rate_limited", "success"), ("both_transient", "success")])
+        self.assertEqual({k for k, row in endpoints.items() if "client_retry" in row},
+                         {"both_transient", "head_timeout"})
 
     def test_download_attempts_with_invalid_results_still_rotate(self):
         paths = {"A": ([NODE], "a"), "B": ([NODE], "b")}
