@@ -291,7 +291,7 @@ class ProfileTest(unittest.TestCase):
         endpoints[ids[pokemon["name"]]]["client_checks"][health] = ("success", .12)
         self.assertEqual(render(liangxin_first, [*priority_pools, dasho])["reason"], "pokemon-leads-both")
 
-        common = "https://common.fixture.test/check"
+        common = "https://connect.rom.miui.com/generate_204"
         dedicated = deepcopy(state)
         for row in dedicated["health_endpoints"].values():
             row["client_ready"].append(common)
@@ -304,8 +304,18 @@ class ProfileTest(unittest.TestCase):
                                     now, priority=fixed, chatgpt_health_url=common, **common_options)
         self.assertEqual(fixed["order"], list(priority_pools[::-1]))
         self.assertEqual(fixed["comparison"], {})
-        for raw, wire in primary_body.values():
-            self.assertEqual(group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT)["url"], common)
+        for kind, (raw, wire) in primary_body.items():
+            body = publisher.guarded_at(raw, wire, now)
+            self.assertIs(body["unified-delay"], False)
+            for pool in (publisher.CHATGPT, *publisher.CHATGPT_PRIORITY, publisher.CHATGPT_DASHO):
+                settings = group(body, pool)
+                self.assertEqual(settings["url"], common)
+                self.assertEqual(settings["expected-status"], 204)
+                self.assertEqual(settings["interval"], 120 if kind == "flclash-phone" else 60)
+                self.assertEqual(settings["timeout"], 5000)
+                self.assertIs(settings["lazy"], False)
+                self.assertEqual(settings.get("max-failed-times"), 2 if pool == publisher.CHATGPT_DASHO else None)
+            self.assertNotIn("timeout", group(body, publisher.DEFAULT))
 
         # Formal ranking, unlike the old shadow, controls all three actual projections.
         from itertools import permutations
