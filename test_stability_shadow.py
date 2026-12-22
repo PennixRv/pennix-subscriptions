@@ -157,9 +157,64 @@ class ShadowOrderTest(unittest.TestCase):
                   "c": ["pass"] * 6, "l": ["pass"] * 6}
         report = self.report(series, pools=pools)
         self.assertEqual(report["suggested_members"]["Pokemon"], ["P:2", "P:1", "P:3"])
-        self.assertEqual(report["suggested_groups"], ["Liangxin", "Pokemon"])
+        self.assertEqual(report["suggested_groups"], ["Pokemon", "Liangxin"])
         self.assertEqual(report["formal_groups"], list(pools))
-        self.assertEqual(report["group_comparisons"][0]["pairs"], [["P:1", "L:1", 6, 0, 4]])
-        self.assertIn("P:1/L:1", report["backup_entry_exit"])
-        self.assertNotIn("P:2/L:1", report["backup_entry_exit"])
+        self.assertEqual(report["group_comparisons"][0]["pairs"], [["P:2", "L:1", 6, 0, 0]])
+        self.assertIn("P:2/L:1", report["backup_entry_exit"])
+        self.assertNotIn("P:1/L:1", report["backup_entry_exit"])
         self.assertTrue(any(pair[:2] == ["P:2", "P:1"] for d in report["comparisons"] for pair in d["pairs"]))
+
+    def test_diversity_uses_fourth_backup_without_crossing_unknown_or_tier(self):
+        pools = {"Pokemon": [("p", "p", 1), ("b", "b", 1), ("c", "c", 1), ("d", "d", 1)],
+                 "Liangxin": [], "Dasho": []}
+        routes = dict.fromkeys("pbc", ("entry", "exit")) | {"d": ("other", "other")}
+        history = [dict.fromkeys("pbcd", "pass") for _ in range(6)]
+        result = shadow.suggested_order(history, pools, list(pools), "Pokemon", routes)
+        self.assertEqual(result["suggested_members"]["Pokemon"], ["p", "d", "b", "c"])
+        for row in history:
+            row["c"] = "unknown"
+        result = shadow.suggested_order(history, pools, list(pools), "Pokemon", routes)
+        self.assertEqual(result["suggested_members"]["Pokemon"], ["p", "b", "c", "d"])
+        for row in history:
+            row["c"] = "pass"
+        pools["Pokemon"][-1] = ("d", "d", 2)
+        result = shadow.suggested_order(history, pools, list(pools), "Pokemon", routes)
+        self.assertEqual(result["suggested_members"]["Pokemon"], ["p", "b", "c", "d"])
+
+
+class FormalDecisionTest(unittest.TestCase):
+    def inputs(self):
+        groups = ["Pokemon", "Liangxin", "Dasho"]
+        context = {"groups": groups, "active": groups[1:], "at": 1, "baseline_round": 0,
+                   "probe_policy": "policy", "history_stamp": "history", "history": [], "windows": []}
+        inputs = {"pools": {name: [[name, name, None]] for name in groups},
+                  "routes": dict.fromkeys(groups, (None, None)), "observations": "observations"}
+        return context, inputs
+
+    def test_restored_source_cannot_reclaim_dormant_first_position(self):
+        context, inputs = self.inputs()
+        result = shadow.formal_decision(context, inputs, "Pokemon")
+        self.assertEqual(result["active"], ["Liangxin", "Dasho", "Pokemon"])
+        self.assertEqual(result["order"], result["active"])
+        inputs["pools"]["Pokemon"] = []
+        result = shadow.formal_decision(context, inputs, "Pokemon")
+        self.assertEqual(result["order"], ["Pokemon", "Liangxin", "Dasho"])
+        self.assertEqual(result["active"], ["Liangxin", "Dasho"])
+
+    def test_all_six_orders_follow_pairwise_evidence_not_source_names(self):
+        from itertools import permutations
+        context, inputs = self.inputs()
+        context["active"] = context["groups"]
+        for expected in permutations(context["groups"]):
+            context["history"] = [{name: "fail" if i < 2 * rank else "pass"
+                                   for rank, name in enumerate(expected)} for i in range(6)]
+            result = shadow.formal_decision(context, inputs, "Pokemon")
+            self.assertEqual(result["active"], list(expected))
+            self.assertEqual(result["members"], {name: [name] for name in context["groups"]})
+        context["retained"] = True
+        self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"], context["groups"])
+
+    def test_manual_slot_boundary_is_the_automatic_slot(self):
+        stamp = int(datetime(2026, 12, 22, 4, 4, tzinfo=UTC).timestamp() * 1000)
+        self.assertEqual(shadow.observation_slot(stamp).isoformat(), "2026-12-22T06:05:00+08:00")
+        self.assertEqual(shadow.observation_slot(stamp + 60_000).isoformat(), "2026-12-22T12:05:00+08:00")

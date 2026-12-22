@@ -286,6 +286,41 @@ class ProfileTest(unittest.TestCase):
         for raw, wire in primary_body.values():
             self.assertEqual(group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT)["url"], common)
 
+        # Formal ranking, unlike the old shadow, controls all three actual projections.
+        from itertools import permutations
+        pool_ids = {publisher.CHATGPT_SG: ids[pokemon["name"]],
+                    publisher.CHATGPT_LIANGXIN: ids[OTHER["name"]], dasho: ids[NODE["name"]]}
+        for expected in permutations(pool_ids):
+            history = [{pool_ids[pool]: "fail" if i < rank * 2 else "pass"
+                        for rank, pool in enumerate(expected)} for i in range(6)]
+            context = {"groups": list(pool_ids), "active": list(pool_ids), "history": history,
+                       "at": now, "baseline_round": now - 1, "history_stamp": "fixture",
+                       "probe_policy": "fixture", "windows": list(range(6))}
+            decision, orders = {}, {}
+            profiles = guarded_pair(rule_bundle(), nodes, dedicated | {"ranking_observations": dedicated},
+                                    "home.test", "https://geo.home.test", now, priority={},
+                                    chatgpt_health_url=common, ranking_context=context, ranking=decision,
+                                    orders=orders, **common_options)
+            self.assertEqual(decision["active"], list(expected))
+            for raw, wire in profiles.values():
+                self.assertEqual(group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT)["proxies"],
+                                 list(expected))
+                self.assertEqual(yaml.safe_load(js_render(raw, now, publisher.guarded_script(
+                    {raw["x-home-snapshot"]: wire}))), publisher.guarded_at(raw, wire, now))
+        # An unqualified alias in another source must not steal a qualified member's name.
+        shared_nodes = [OTHER | {"name": pokemon["name"]} if node["name"] == pokemon["name"] else node
+                        for node in nodes]
+        shared_state = deepcopy(dedicated)
+        for row in shared_state["records"]:
+            if row["identity"] == ids[pokemon["name"]]:
+                row["identity"] = ids[OTHER["name"]]
+        shared = guarded_pair(rule_bundle(), shared_nodes, shared_state | {"ranking_observations": shared_state},
+                              "home.test", "https://geo.home.test", now, priority={},
+                              chatgpt_health_url=common, ranking_context=context, ranking={}, **common_options)
+        for raw, wire in shared.values():
+            names = group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT_LIANGXIN)["proxies"]
+            self.assertTrue(names and all(name.startswith("Liangxin|") for name in names))
+
         # A missing HEAD/unknown business result cannot extend an old deadline or undo a known denial.
         unknown = dedicated | {"records": [item for item in dedicated["records"] if item["metric"] != "openai"]}
         held = {priority_pools[0]: {ids[pokemon["name"]]: now + 1000},

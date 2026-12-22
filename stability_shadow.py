@@ -1,10 +1,12 @@
-"""Private release observations and read-only ChatGPT ordering suggestions."""
+"""Bounded path observations and reproducible ChatGPT ordering decisions."""
 
 import json
 import re
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations, groupby
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from qualification import HOUR
 from state import write_state
@@ -22,6 +24,15 @@ POLICY_ID = re.compile(r"h[0-9a-f]{64}")
 MAX_PATHS = 512
 MAX_PAIRS = 16_384
 MAX_DETAILS = 32
+RANKING_VERSION = 1
+
+
+def observation_slot(stamp):
+    local = datetime.fromtimestamp(stamp / 1000, ZoneInfo("Asia/Shanghai"))
+    start = local.replace(hour=local.hour // 6 * 6, minute=5, second=0, microsecond=0)
+    if start > local:
+        start -= timedelta(hours=6)
+    return start
 
 
 def unique_object(pairs):
@@ -218,12 +229,50 @@ def suggested_order(history, pools, groups, pokemon, routes):
     formal = {pool: [label for label, _, _ in members] for pool, members in pools.items()}
     proposed = {pool: [label for tier in partitions for label in rank(tier, lambda name: name)]
                 for pool, partitions in tiers.items()}
-    group_order = rank(active, lambda pool: formal[pool][0], heads=True)
+
+    def diversify(original, label, prefix=()):
+        if len(history) < 6 or len(original) + len(prefix) < 3:
+            return original
+        result = list(prefix) if prefix else [original[0]]
+        remaining = list(original) if prefix else original[1:]
+        while remaining:
+            first = label(remaining[0])
+            signature = votes[first]
+            count = (signature[0] | signature[1]).bit_count()
+            end = 1
+            if count >= 3:
+                while end < len(remaining) and votes[label(remaining[end])] == signature:
+                    end += 1
+            segment, remaining = remaining[:end], remaining[end:]
+            selected = [routes.get(label(item), (None, None)) for item in result]
+            if any(None in route for route in selected + [routes.get(label(item), (None, None))
+                                                          for item in segment]):
+                result.extend(segment)
+                continue
+            while segment:
+                def shared(item):
+                    route = routes[label(item)]
+                    return sum(a == b for prior in selected for a, b in zip(prior, route, strict=True))
+                item = min(segment, key=shared)
+                result.append(item)
+                selected.append(routes[label(item)])
+                segment.remove(item)
+        return result[len(prefix):] if prefix else result
+
+    for pool, partitions in tiers.items():
+        ordered = []
+        for tier in partitions:
+            members = [name for name in proposed[pool] if name in tier]
+            # A multiplier boundary also bounds diversity tie-breaking.
+            ordered.extend(diversify(members, lambda name: name, ordered))
+        proposed[pool] = ordered
+    group_order = diversify(rank(active, lambda pool: proposed[pool][0], heads=True),
+                            lambda pool: proposed[pool][0])
     # Entry and exit evidence are separate; neither implies different operators.
     distinct = {}
-    heads = [formal[group][0] for group in active]
+    heads = [proposed[group][0] for group in active]
     pairs = [*combinations(heads, 2)]
-    for members in formal.values():
+    for members in proposed.values():
         pairs.extend((members[0], backup) for backup in members[1:])
     for a, b in pairs:
         distinct[f"{a}/{b}"] = [
@@ -238,3 +287,37 @@ def suggested_order(history, pools, groups, pokemon, routes):
             "counts": counts, "comparisons": decisions, "group_comparisons": head_comparisons,
             "pair_reasons": dict(reasons), "within_group_retained_examples": retained_example,
             "comparison_details_omitted": details_omitted, "backup_entry_exit": distinct}
+
+
+def formal_decision(context, inputs, pokemon):
+    """Pure replay of one frozen input; no eligibility or expiry is changed here."""
+    groups = context["groups"]
+    if len(groups) != 3 or len(set(groups)) != 3:
+        raise ValueError("invalid_group_memory")
+    active_before = context["active"]
+    if len(set(active_before)) != len(active_before) or not set(active_before) <= set(groups):
+        raise ValueError("invalid_active_memory")
+    pools = inputs["pools"]
+    if set(pools) != set(groups):
+        raise ValueError("invalid_ranking_pools")
+    active = [group for group in active_before if pools[group]]
+    active.extend(group for group in groups if pools[group] and group not in active)
+    baseline = [*active, *(group for group in groups if group not in active)]
+    report = suggested_order(context["history"], pools, baseline, pokemon, inputs["routes"])
+    members = report.get("suggested_members", {group: [row[0] for row in pools[group]] for group in groups})
+    selected = report.get("suggested_groups", active)
+    if context.get("retained"):
+        members = {group: [row[0] for row in pools[group]] for group in groups}
+        selected = [group for group in groups if pools[group]]
+        report["status"] = "retained_qualification"
+    # Dormant positions are memory only; a returning group cannot displace a survivor.
+    iterator = iter(selected)
+    memory = [next(iterator) if group in active else group for group in groups]
+    return {"version": RANKING_VERSION, "at": context["at"], "baseline_round": context["baseline_round"],
+            "probe_policy": context["probe_policy"], "history_stamp": context["history_stamp"],
+            "windows": context["windows"], "order": memory, "active": selected,
+            "members": members, "reason": report["status"],
+            "counts": report.get("counts", {}), "comparisons": report.get("group_comparisons", []),
+            "pair_reasons": report.get("pair_reasons", {}), "retained": bool(context.get("retained")),
+            "backup_entry_exit": report.get("backup_entry_exit", {}),
+            "inputs": inputs}
