@@ -51,6 +51,19 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_stop_after_first_reflector_does_not_start_the_second(self):
+        from threading import Event
+        from node_probe import ObservationCancelled
+        stop = Event()
+        reply = Download(b"ip=8.8.8.8\nloc=SG\n")
+        def request(*args, **kwargs):
+            stop.set()
+            return nullcontext(reply)
+        with patch("node_probe.response", side_effect=request) as response:
+            with self.assertRaises(ObservationCancelled):
+                exit_probe({"trace": "trace", "json": "json"}, None, 6, stop_requested=stop.is_set)
+            response.assert_called_once()
+
     def test_cancelled_observation_starts_no_dns_or_network_work(self):
         from node_probe import ObservationCancelled, collect_node
         with patch("node_probe.domain_entry") as dns, patch("node_probe.core_tunnel") as core:

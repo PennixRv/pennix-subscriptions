@@ -70,6 +70,27 @@ process.stdout.write(s.subMod(input, "clash"));""",
 
 
 class ProfileTest(unittest.TestCase):
+    def test_equal_numeric_multiplier_texts_remain_one_ranking_tier(self):
+        now = 20 * HOUR
+        nodes = [NODE | {"name": f"Pokemon|SG|{i}", "port": 450 + i} for i in (1, 2)]
+        ids = {name: pair[1] for name, pair in explicit_paths(nodes).items()}
+        a, b = ids.values()
+        records = [asdict(Observation(identity, metric, now, now, "success", "SG",
+                                     "8.8.8.8" if metric == "exit" else None,
+                                     native_name=name if metric == "openai" else None))
+                   for name, identity in ids.items() for metric in ("health", "exit", "openai")]
+        observed = {"outage": False, "round": now, "records": records, "speed": {}}
+        pools = [*publisher.CHATGPT_PRIORITY, publisher.CHATGPT_DASHO]
+        context = {"groups": pools, "active": pools, "at": now, "baseline_round": 1,
+                   "probe_policy": "fixture", "history_stamp": "fixture", "windows": list(range(6)),
+                   "history": [{a: "fail" if i < 2 else "pass", b: "pass"} for i in range(6)]}
+        ranking = {}
+        guarded_pair(rule_bundle(), nodes, observed | {"ranking_observations": observed}, "home.test",
+                     "https://geo.home.test", now, full_names=True, priority={}, ranking=ranking,
+                     ranking_context=context, rates=publisher.pokemon_rates(
+                         {"first [1x]": nodes[0]["name"], "second [1.0x]": nodes[1]["name"]}))
+        self.assertEqual(ranking["members"][publisher.CHATGPT_SG], [b, a])
+
     def test_pokemon_groups_use_stable_order_and_keep_withdrawal_across_new_snapshots(self):
         now = 20 * HOUR
         nodes = [NODE, OTHER, *(NODE | {"name": f"Pokemon|SG|{i}", "port": 450 + i}
