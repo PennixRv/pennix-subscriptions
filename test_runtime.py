@@ -14,6 +14,31 @@ import validation
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_stop_interrupts_observation_but_not_an_entered_transaction(self):
+        from threading import Event
+        stop = Event()
+        with TemporaryDirectory() as temporary, patch.object(publisher, "HOME", Path(temporary)):
+            (publisher.HOME / "guarded-release.json").write_text("{}")
+            def preview(*args, **kwargs):
+                stop.set()
+                return {"outage": False}
+            with patch.object(publisher, "preview", side_effect=preview), \
+                    patch.object(publisher, "run_guarded") as commit:
+                with self.assertRaises(publisher.ObservationCancelled):
+                    schedule.publish_cycle(None, "key", True, stop_requested=stop.is_set)
+                commit.assert_not_called()
+            stop.clear()
+            with patch.object(publisher, "preview", return_value={"outage": False}), \
+                    patch.object(publisher, "run_guarded", side_effect=lambda *a, **kw: stop.set()) as commit:
+                self.assertTrue(schedule.publish_cycle(None, "key", True, stop_requested=stop.is_set))
+                commit.assert_called_once()
+            now = datetime(2026, 12, 22, 12, 5, tzinfo=schedule.ZONE)
+            def interrupted():
+                raise publisher.ObservationCancelled()
+            schedule.attempt(now.isoformat(), publisher.HOME, interrupted, guarded=True, now=now)
+            self.assertEqual(json.loads((publisher.HOME / ".guarded-scheduled-slot.json").read_bytes())["status"],
+                             "interrupted")
+
     def test_guarded_main_enables_only_shadow_info(self):
         script = """
 from unittest.mock import patch

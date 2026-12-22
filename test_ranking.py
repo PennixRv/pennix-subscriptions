@@ -1,0 +1,83 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import publisher as p
+import stability_shadow as shadow
+
+
+class RankingBindingTest(unittest.TestCase):
+    def test_own_admission_advance_keeps_bound_prior_qualification_without_extending_it(self):
+        with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
+            previous = {"round": 1, "batch": "old", "chatgpt_health_url": "https://fixture.test/"}
+            files = {
+                p.DOWNLOAD_ADMISSION: {"round": 2, "batch": "new"},
+                "pending-release.json": {"admission_round": 2, "candidate": {"chatgpt_baseline_round": 1}},
+                "guarded-stability.json": {"chatgpt_baseline": {
+                    "release": p.snapshot_stamp(previous), "url": previous["chatgpt_health_url"],
+                    "members": {p.CHATGPT_SG: {"a": 100, "b": 200}}}},
+            }
+            for name, contents in files.items():
+                (p.HOME / name).write_text(json.dumps(contents))
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {p.CHATGPT_SG: {"b": 200}})
+            (p.HOME / "pending-release.json").unlink()
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {})
+
+    def test_promotion_replays_frozen_history_confirmation_observations_and_all_profiles(self):
+        with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
+            pools = [*p.CHATGPT_PRIORITY, p.CHATGPT_DASHO]
+            nodes = [{"name": name, "type": "ss", "server": f"192.0.2.{i}", "port": 443}
+                     for i, name in enumerate(pools, 1)]
+            ids = {name: path[1] for name, path in p.explicit_paths(nodes).items()}
+            prior = {"round": 1, "chatgpt_priority": {"order": pools[:2]}}
+            observed = {"records": []}
+            args = SimpleNamespace(probes={"health": ["a", "b"], "timeout": 6,
+                                          "chatgpt": {"common": "a"}, "exit": {}})
+            (p.HOME / "guarded-release.json").write_text(json.dumps(prior))
+            (p.HOME / "guarded-observations.json").write_text(json.dumps(observed))
+            context = p.ranking_context(prior, args.probes, 10)
+            inputs = {"pools": {name: [[identity, identity, None]] for name, identity in ids.items()},
+                      "routes": dict.fromkeys(ids.values(), [None, None]),
+                      "observations": p.snapshot_stamp(observed)}
+            decision = shadow.formal_decision(context, inputs, p.CHATGPT_SG)
+            groups = [{"name": p.CHATGPT, "proxies": decision["active"]},
+                      *[{"name": name, "proxies": [name]} for name in pools]]
+            wire = [nodes, groups, {}, {}]
+            candidate = {"chatgpt_ranking": decision, "snapshots": {"one": wire}, "round": 3,
+                         "chatgpt_order": {}, "templates": {}}
+            p.verify_ranking(candidate, args)
+            for changed in ("history", "observations", "baseline", "projection"):
+                with self.subTest(changed=changed):
+                    if changed == "history":
+                        (p.HOME / shadow.FILENAME).write_text(json.dumps({
+                            "version": 1, "slots": [{"slot_ms": 1, "probe_policy": context["probe_policy"],
+                                                    "results": {}}]}))
+                    elif changed == "observations":
+                        (p.HOME / "guarded-observations.json").write_text('{"records":[1]}')
+                    elif changed == "baseline":
+                        (p.HOME / "guarded-release.json").write_text(json.dumps(prior | {"round": 2}))
+                    else:
+                        groups[0]["proxies"] = decision["active"][::-1]
+                    with self.assertRaises(RuntimeError):
+                        p.verify_ranking(candidate, args)
+                    (p.HOME / shadow.FILENAME).unlink(missing_ok=True)
+                    (p.HOME / "guarded-observations.json").write_text(json.dumps(observed))
+                    (p.HOME / "guarded-release.json").write_text(json.dumps(prior))
+                    groups[0]["proxies"] = decision["active"]
+            (p.HOME / "guarded-stability.json").write_text('{"slot":null}')
+            with patch.object(p, "build_preview", return_value=candidate) as rebuild:
+                p.verify_ranking(candidate, args, rebuild=True)
+                rebuild.assert_called_once_with(args, revalidate=True, native_after=None)
+            for key in ("chatgpt_ranking", "chatgpt_order", "templates", "snapshots"):
+                with self.subTest(key=key), patch.object(p, "build_preview",
+                                                        return_value=candidate | {key: {}}):
+                    if candidate[key] == {}:
+                        with patch.object(p, "build_preview", return_value=candidate | {key: {"wrong": True}}):
+                            with self.assertRaisesRegex(RuntimeError, "independently rebuilt"):
+                                p.verify_ranking(candidate, args, rebuild=True)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "independently rebuilt"):
+                            p.verify_ranking(candidate, args, rebuild=True)

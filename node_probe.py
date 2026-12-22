@@ -35,6 +35,15 @@ class SampleWindowEnded(TimeoutError):
     pass
 
 
+class ObservationCancelled(Exception):
+    pass
+
+
+def check_stop(requested):
+    if requested is not None and requested():
+        raise ObservationCancelled("Observation stopped for maintenance")
+
+
 def epoch_ms():
     return time_ns() // 1_000_000
 
@@ -99,14 +108,18 @@ def domain_entry(host, timeout=5):
     return "unconfirmed_dns"
 
 
-def ipv4_probe_paths(paths, concurrency, timeout=5):
+def ipv4_probe_paths(paths, concurrency, timeout=5, *, stop_requested=None):
     """Classify the actual first hop, not the final hop or its exit IP."""
     paths = {name: (path, identity) for name, (path, identity) in paths.items()
              if isinstance(path[0].get("server"), str) and path[0]["server"]}
     hosts = sorted({path[0]["server"] for path, _ in paths.values()
                     if server_ip(path[0]["server"]) is None and path[0].get("ip-version") != "ipv6"})
+    def classify(host):
+        check_stop(stop_requested)
+        return domain_entry(host, timeout)
+
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        resolutions = dict(zip(hosts, executor.map(lambda host: domain_entry(host, timeout), hosts), strict=True))
+        resolutions = dict(zip(hosts, executor.map(classify, hosts), strict=True))
     eligible, counts = {}, Counter()
     for name, (path, identity) in paths.items():
         hop = path[0]
@@ -194,10 +207,11 @@ class ExitProbe:
     checks: dict[str, str]
 
 
-def exit_probe(targets, port, timeout):
+def exit_probe(targets, port, timeout, *, stop_requested=None):
     """Observe both endpoints; country agreement does not imply IP agreement."""
     opinions, checks = [], {}
     for format, keys in (("trace", ("ip", "loc")), ("json", ("ip", "country_code"))):
+        check_stop(stop_requested)
         try:
             with response(targets[format], port, timeout) as message:
                 if message.status != 200:
@@ -324,11 +338,12 @@ def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None
                       False, reason)
 
 
-def health_probe(targets, port, timeout):
+def health_probe(targets, port, timeout, *, stop_requested=None):
     """Return actual reachability only where a known response was verified."""
     def sample():
         results = {}
         for target in targets:
+            check_stop(stop_requested)
             try:
                 status, duration = small_probe(target, port, timeout)
             except (OSError, http.client.HTTPException):
@@ -347,6 +362,7 @@ def health_probe(targets, port, timeout):
             continue
         samples = [duration]
         for _ in range(2):
+            check_stop(stop_requested)
             try:
                 status, duration = small_probe(target, port, timeout)
             except (OSError, http.client.HTTPException):
@@ -361,16 +377,22 @@ def health_probe(targets, port, timeout):
 
 def collect_node(name, path, identity, settings, started):
     """One ephemeral loopback listener per effective route, with no fallback."""
+    requested = settings.get("_stop_requested")
+    check_stop(requested)
     with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"],
                       "ipv6": False, "hosts": {}}) as port:
-        health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"])
+        health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"],
+                                                 **({"stop_requested": requested} if requested else {}))
         observations = [Observation(identity, "health", started, epoch_ms(), health)]
         # Ordinary GET evidence cannot establish that stock clients' HEAD probes pass.
-        checks = {url: client_health(url, port, settings["timeout"]) for url in settings["client_health"]
-                  if endpoints.get(url) == "success"
-                  or (url == settings.get("client_target") and health == "success")}
+        checks = {}
+        for url in settings["client_health"]:
+            check_stop(requested)
+            if endpoints.get(url) == "success" or (url == settings.get("client_target") and health == "success"):
+                checks[url] = client_health(url, port, settings["timeout"])
         if health == "success" and "exit" in settings:
-            result = exit_probe(settings["exit"], port, settings["timeout"])
+            result = exit_probe(settings["exit"], port, settings["timeout"],
+                                **({"stop_requested": requested} if requested else {}))
             observations.append(Observation(identity, "exit", started, epoch_ms(),
                                             result.result, result.country, result.ip, result.checks))
         return observations, latency, endpoints, checks
@@ -379,6 +401,7 @@ def collect_node(name, path, identity, settings, started):
 def controlled_targets(settings):
     active = []
     for url in settings["health"]:
+        check_stop(settings.get("_stop_requested"))
         try:
             if small_probe(url, None, settings["timeout"])[0] == 204:
                 active.append(url)
@@ -419,11 +442,15 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
         return
 
     def measure(item):
+        check_stop(probes.get("_stop_requested"))
         identity, (name, path, retry_head, retry_exit) = item
         try:
             with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False, "hosts": {}}) as port:
                 head = client_health(target, port, timeout) if retry_head else None
-                exit_check = exit_probe(probes["exit"], port, timeout) if retry_exit else None
+                check_stop(probes.get("_stop_requested"))
+                exit_check = (exit_probe(probes["exit"], port, timeout,
+                                        **({"stop_requested": probes["_stop_requested"]}
+                                           if probes.get("_stop_requested") else {})) if retry_exit else None)
                 return identity, head, exit_check, epoch_ms()
         except (RuntimeError, OSError, http.client.HTTPException):
             return identity, None, None, epoch_ms()
@@ -488,6 +515,7 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
     def controlled(reserved):
         for target, expected, method in [*((url, 204, "GET") for url in settings["health"]),
                                          (common, 204, "HEAD"), (backup, 204, "HEAD")]:
+            check_stop(settings.get("_stop_requested"))
             remaining = min(timeout, deadline - monotonic() - reserved)
             if remaining <= 0:
                 return False
@@ -500,6 +528,7 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
         return True
 
     def measure(work):
+        check_stop(settings.get("_stop_requested"))
         identity, kind = work
         name, path = by_identity[identity]
         # Allow for the core's five-second startup and three-second shutdown.
@@ -511,8 +540,11 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
                 if remaining <= 0:
                     return identity, kind, None, None
                 if kind == "exit":
-                    return identity, kind, exit_probe(settings["exit"], port, remaining), None
+                    return identity, kind, exit_probe(settings["exit"], port, remaining,
+                        **({"stop_requested": settings["_stop_requested"]}
+                           if settings.get("_stop_requested") else {})), None
                 other = client_health(backup, port, remaining)
+                check_stop(settings.get("_stop_requested"))
                 if other[0] == "success":
                     remaining = min(timeout, deadline - monotonic() - reserve - 3)
                     if remaining > 0:
@@ -546,12 +578,18 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
 
 
 def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None,
-                  dasho_retry=None, liangxin_retry=(), client_target=None, chatgpt_retry=None):
+                  dasho_retry=None, liangxin_retry=(), client_target=None, chatgpt_retry=None,
+                  stop_requested=None):
     """Keep positive observations; declare negatives only with full controls."""
+    check_stop(stop_requested)
+    if stop_requested is not None:
+        settings = {**settings, "_stop_requested": stop_requested}
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
     configured = explicit_paths(proxies)
-    paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"], settings["timeout"])
+    paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"], settings["timeout"],
+                                         **({"stop_requested": stop_requested} if stop_requested else {}))
+    check_stop(stop_requested)
     started = epoch_ms()
     ended = started
     offered = {identity for _, identity in paths.values()}
@@ -576,7 +614,11 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         client_targets = list(before)
         if client_target and client_target not in client_targets:
             client_targets.append(client_target)
-        client_before = [url for url in client_targets if client_health_passes(url, None, settings["timeout"])]
+        client_before = []
+        for url in client_targets:
+            check_stop(stop_requested)
+            if client_health_passes(url, None, settings["timeout"]):
+                client_before.append(url)
         client_checks = list(client_before)
         if client_target and client_target not in client_checks:
             client_checks.append(client_target)
@@ -584,6 +626,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
                            "client_target": client_target}
 
         def one(item):
+            check_stop(stop_requested)
             name, (path, identity) = item
             try:
                 return name, collect_node(name, path, identity, active_settings, started)
@@ -606,6 +649,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     if not first:
         return record
     after = controlled_targets(settings)
+    check_stop(stop_requested)
     complete = before == after == settings["health"]
     controlled = set(before) & set(after)
     record["health_controls"] = [url for url in settings["health"] if url in controlled]
@@ -654,7 +698,9 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     else:
         speed_paths = paths
     if speed and reachable:
-        sample_speed(speed_paths, reachable, speed, record["speed"])
+        sample_speed(speed_paths, reachable,
+                     {**speed, "_stop_requested": stop_requested} if stop_requested else speed, record["speed"])
+    check_stop(stop_requested)
     record["latencies"], record["backup_latencies"] = (
         {paths[name][1]: duration for name, (target, duration) in latencies.items() if target == endpoint}
         for endpoint in settings["health"]
@@ -680,6 +726,7 @@ def sample_speed(paths, reachable, settings, previous):
     attempts = {}
 
     def measure(identity, source, *, size=None, block_sha256=None):
+        check_stop(settings.get("_stop_requested"))
         name, path = by_identity[identity]
         try:
             with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False}) as port:
@@ -704,6 +751,7 @@ def sample_speed(paths, reachable, settings, previous):
             if not queue and target == 1 and primary:
                 queue = [primary[-1]]
         for identity in queue:
+            check_stop(settings.get("_stop_requested"))
             if budget == 0:
                 break
             history = attempts.setdefault(identity, [])

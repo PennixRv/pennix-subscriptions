@@ -28,13 +28,17 @@ def due_slot(now, guarded=False):
     return (local - timedelta(hours=1)).replace(minute=35)
 
 
-def publish_cycle(args, key, guarded, *, slot=None):
+def publish_cycle(args, key, guarded, *, slot=None, stop_requested=None):
+    publisher.check_stop(stop_requested)
     released = (publisher.HOME / "guarded-release.json").is_file()
     if guarded != released:
         raise RuntimeError("Schedule mode does not match the verified native publication mode")
     if guarded:
-        candidate = (publisher.preview(args, native_after=slot.replace(minute=0), scheduled_slot=slot)
-                     if slot else publisher.preview(args))
+        options = {"stop_requested": stop_requested} if stop_requested else {}
+        candidate = (publisher.preview(args, native_after=slot.replace(minute=0), scheduled_slot=slot, **options)
+                     if slot else publisher.preview(args, **options))
+        publisher.check_stop(stop_requested)
+        # Once the transaction starts, finish or leave native recoverable pending state.
         publisher.run_guarded(args, key, expected_candidate=candidate)
         if not (candidate["outage"] or candidate.get("degraded_sources")) and candidate.get("pokemon_present") is False:
             return "verified_two_sources"
@@ -67,6 +71,9 @@ def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
         write_state(marker, record)
         try:
             result = publish()
+        except publisher.ObservationCancelled:
+            write_state(marker, {**record, "status": "interrupted"})
+            print("Scheduled observation interrupted before transaction", flush=True)
         except publisher.StabilityPending as error:
             retry = datetime.fromtimestamp(error.retry_after / 1000, ZONE).isoformat()
             write_state(marker, {**record, "status": "waiting_stability", "retry_after": retry})
@@ -117,7 +124,7 @@ def main():
         key = Path("/run/publisher/maintenance.key").read_text().strip()
         if not key:
             raise RuntimeError("Maintenance key is empty")
-        return publish_cycle(args, key, guarded, slot=slot)
+        return publish_cycle(args, key, guarded, slot=slot, stop_requested=stop.is_set)
 
     while not stop.is_set():
         now = datetime.now(ZONE)

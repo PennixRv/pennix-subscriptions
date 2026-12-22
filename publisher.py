@@ -38,6 +38,8 @@ import stability_shadow
 
 from node_probe import (
     ENTRY_IPV4_HOURS,
+    ObservationCancelled,
+    check_stop,
     collect_round,
     explicit_paths,
     server_ip,
@@ -1120,7 +1122,8 @@ def plain_group_name(name):
     return name == name.strip() and all(part.isalpha() for part in name.split(" "))
 
 
-def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, chatgpt_priority=None):
+def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, chatgpt_priority=None,
+                     chatgpt_groups=None):
     """Keep the unprocessed native YAML safe even when both scripts fail."""
     if any(key in profile for key in ("proxy-providers", "x-home-snapshot",
                                       "x-home-preferred", "x-home-telegram")):
@@ -1156,6 +1159,10 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, 
                 if (tuple(chatgpt_priority) not in (CHATGPT_PRIORITY, CHATGPT_PRIORITY[::-1])
                         or not full_names):
                     raise ValueError("Invalid confirmed ChatGPT source priority")
+                if chatgpt_groups is not None:
+                    if (len(chatgpt_groups) != 3 or set(chatgpt_groups) != {*CHATGPT_PRIORITY, CHATGPT_DASHO}):
+                        raise ValueError("Invalid confirmed three-source ChatGPT ranking")
+                    order = chatgpt_groups
                 expected = sorted(((pool, source, "fallback") for pool, source, _ in expected),
                                   key=lambda row: order.index(row[0]))
             if members != [pool for pool, _, _ in expected] or expiry:
@@ -1403,7 +1410,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
                  preferred_order=None, orders=None, rates=None, released=(),
                  priority=None, previous_priority=None, shadow_sample=None, chatgpt_health_url=None,
-                 retain_chatgpt=None, denied_chatgpt=()):
+                 retain_chatgpt=None, denied_chatgpt=(), ranking_context=None, ranking=None):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -1614,6 +1621,40 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                         comparison[pool] = {"native_ms": native_latencies[first], "head_ms": head_ms(first)}
                 priority.update(chatgpt_source_priority(previous_priority or {}, comparison))
                 order = [*priority["order"], CHATGPT_DASHO]
+                if ranking_context is not None:
+                    inputs = {"pools": {}, "routes": {},
+                              "observations": snapshot_stamp(observations["ranking_observations"])}
+                    for pool in ranking_context["groups"]:
+                        names = service_deadlines.get(pool, {})
+                        inputs["pools"][pool] = []
+                        for node_name in names:
+                            identity = identities[node_name]
+                            inputs["pools"][pool].append(
+                                [identity, identity, str(rates[node_name][0].normalize())
+                                 if pool == CHATGPT_SG else None])
+                            entry = paths[node_name][0][0]
+                            address = server_ip(entry["server"])
+                            observed = exit_round.get(identity)
+                            inputs["routes"][identity] = [
+                                f"{address}:{entry['port']}" if address is not None else None,
+                                observed.exit_ip if observed and observed.result == "success" else None]
+                    decision = stability_shadow.formal_decision(ranking_context, inputs, CHATGPT_SG)
+                    ranking.update(decision)
+                    order = decision["order"]
+                    for pool, sequence in decision["members"].items():
+                        old = service_deadlines.get(pool, {})
+                        names_by_identity = {identities[node_name]: node_name for node_name in old}
+                        reordered = {names_by_identity[identity]: old[names_by_identity[identity]]
+                                     for identity in sequence}
+                        if pool in service_deadlines:
+                            service_deadlines[pool] = reordered
+                        for group in auto_groups:
+                            if group["name"] == pool:
+                                group["proxies"] = list(reordered) or ["REJECT"]
+                        if orders is not None:
+                            key = POKEMON_ORDER_KEY if pool == CHATGPT_SG else CHATGPT_SOURCE_ORDER[pool]
+                            if pool in service_deadlines:
+                                orders[key] = list(sequence)
                 pools.sort(key=order.index)
                 if shadow_sample is not None:
                     shadow_inputs = order, service_deadlines
@@ -1659,7 +1700,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 group["interval"] = 120 if group["interval"] == 60 else 600
     result = {
         kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names,
-                               chatgpt_priority=priority["order"] if priority is not None else None)
+                               chatgpt_priority=priority["order"] if priority is not None else None,
+                               chatgpt_groups=ranking["order"] if ranking else None)
         for kind, profile in profiles.items()
     }
     if shadow_inputs is not None:
@@ -2084,10 +2126,11 @@ def rule_snapshot(staging):
     return bundle, rule_dir.name
 
 
-def preview(args, *, native_after=None, scheduled_slot=None):
+def preview(args, *, native_after=None, scheduled_slot=None, stop_requested=None):
     if (HOME / "pending-release.json").exists():
         raise RuntimeError("Settle the pending native release before guarded preview")
-    return build_preview(args, native_after=native_after, scheduled_slot=scheduled_slot)
+    return build_preview(args, native_after=native_after, scheduled_slot=scheduled_slot,
+                         **({"stop_requested": stop_requested} if stop_requested else {}))
 
 
 def stability_binding(paths, sources, probes):
@@ -2103,13 +2146,85 @@ def chatgpt_shadow_policy(probes):
     return snapshot_stamp(parts)
 
 
+def ranking_context(previous, probes, at, *, retained=False):
+    slots = stability_shadow.read_slots(HOME / stability_shadow.FILENAME)
+    policy = chatgpt_shadow_policy(probes)
+    comparable = [row for row in slots if at - stability_shadow.WINDOW <= row["slot_ms"] <= at
+                  and row["probe_policy"] == policy]
+    legacy = [*previous.get("chatgpt_priority", {}).get("order", CHATGPT_PRIORITY), CHATGPT_DASHO]
+    old = previous.get("chatgpt_ranking")
+    groups = {*CHATGPT_PRIORITY, CHATGPT_DASHO}
+    if old is not None:
+        if (not isinstance(old, dict) or type(old.get("version")) is not int
+                or old["version"] != stability_shadow.RANKING_VERSION
+                or not isinstance(old.get("order"), list) or len(old["order"]) != 3
+                or set(old["order"]) != groups or not isinstance(old.get("active"), list)
+                or len(set(old["active"])) != len(old["active"]) or not set(old["active"]) <= groups
+                or not isinstance(old.get("members"), dict) or set(old["members"]) != groups
+                or any(not isinstance(rows, list)
+                       or any(not isinstance(identity, str) or not stability_shadow.PATH_ID.fullmatch(identity)
+                              for identity in rows) or len(set(rows)) != len(rows)
+                       for rows in old["members"].values())):
+            raise RuntimeError("Invalid confirmed ChatGPT ranking; restore the verified private record")
+        memory, active = old["order"], old["active"]
+    else:
+        memory = legacy
+        _, members = confirmed_chatgpt(previous, at)
+        active = [pool for pool in memory if members.get(pool)]
+    return {"groups": memory, "active": active, "at": at, "baseline_round": previous.get("round"),
+            "probe_policy": policy, "history_stamp": snapshot_stamp(slots),
+            "history": [row["results"] for row in comparable],
+            "windows": [row["slot_ms"] for row in comparable], "retained": retained}
+
+
+def verify_ranking(candidate, args, *, rebuild=False):
+    decision = candidate.get("chatgpt_ranking")
+    if decision is None:
+        return  # Legacy pending transactions must remain recoverable.
+    previous_path = HOME / "guarded-release.json"
+    previous = json.loads(previous_path.read_bytes()) if previous_path.exists() else {}
+    context = ranking_context(previous, args.probes, decision["at"], retained=decision["retained"])
+    observed = json.loads((HOME / "guarded-observations.json").read_bytes())
+    if (decision["baseline_round"] != previous.get("round")
+            or decision["inputs"]["observations"] != snapshot_stamp(observed)
+            or stability_shadow.formal_decision(context, decision["inputs"], CHATGPT_SG) != decision):
+        raise RuntimeError("ChatGPT ranking inputs changed; rebuild the guarded candidate")
+    for wire in candidate["snapshots"].values():
+        paths = explicit_paths(wire[0])
+        groups = {group["name"]: group for group in wire[1]}
+        if groups[CHATGPT]["proxies"] != [pool for pool in decision["order"] if pool in groups]:
+            raise RuntimeError("ChatGPT groups differ from the frozen ranking")
+        for pool, sequence in decision["members"].items():
+            names = groups.get(pool, {}).get("proxies", ["REJECT"])
+            actual = [paths[name][1] for name in names if name != "REJECT"]
+            if actual != sequence or set(actual) != {row[1] for row in decision["inputs"]["pools"][pool]}:
+                raise RuntimeError("ChatGPT members differ from the frozen ranking")
+    if rebuild:
+        preparation = json.loads((HOME / "guarded-stability.json").read_bytes())
+        original_slot = preparation.get("slot")
+        rebuilt = build_preview(args, revalidate=True,
+                                native_after=datetime.fromisoformat(original_slot) if original_slot else None)
+        if any(rebuilt[key] != candidate[key]
+               for key in ("round", "chatgpt_ranking", "chatgpt_order", "templates", "snapshots")):
+            raise RuntimeError("ChatGPT ranking differs from independently rebuilt qualification")
+
+
 def confirmed_chatgpt(release, now):
     """All three old shipments must agree before any old credentials can be retained."""
     old_url = release.get("chatgpt_health_url", CLIENT_HEALTH_URL)
     try:
         admission = json.loads((HOME / DOWNLOAD_ADMISSION).read_bytes())
         if (admission["round"], admission["batch"]) != (release["round"], release["batch"]):
-            return old_url, {}
+            # Our admission advances before confirmation; retain only the independently captured old deadlines.
+            pending = json.loads((HOME / "pending-release.json").read_bytes())
+            preparation = json.loads((HOME / "guarded-stability.json").read_bytes())
+            baseline = preparation["chatgpt_baseline"]
+            if (pending["admission_round"] != admission["round"]
+                    or pending["candidate"]["chatgpt_baseline_round"] != release["round"]
+                    or baseline["release"] != snapshot_stamp(release) or baseline["url"] != old_url):
+                return old_url, {}
+            return old_url, {pool: {identity: until for identity, until in members.items() if until > now}
+                             for pool, members in baseline["members"].items()}
         profiles = {(row["kind"]): row["wire"] for row in admission["profiles"].values()}
         if set(profiles) != set(DOWNLOAD_PROFILES):
             return old_url, {}
@@ -2225,9 +2340,11 @@ def verify_stability(candidate, args):
            and item["round_started"] >= candidate["round"] and item["result"] == "failed"
            for item in latest.get("records", [])):
         raise RuntimeError("A newer failed observation revoked guarded stability")
+    verify_ranking(candidate, args)
 
 
-def build_preview(args, *, native_after=None, scheduled_slot=None):
+def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requested=None, revalidate=False):
+    check_stop(stop_requested)
     if args.probes is None:
         raise RuntimeError("Guarded preview requires private probe configuration")
     release = HOME / "guarded-release.json"
@@ -2314,6 +2431,12 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
             if not with_pokemon:
                 preparation["optional_source"] = diagnostics.get("optional_source", "unconfirmed_source_or_census")
     rounds = preparation["rounds"]
+    if POKEMON and policy and "chatgpt_baseline" not in preparation:
+        old_url, old_members = confirmed_chatgpt(previous_release, epoch_ms())
+        preparation["chatgpt_baseline"] = {"release": snapshot_stamp(previous_release),
+                                          "url": old_url, "members": old_members}
+    if revalidate and len(rounds) != 3:
+        raise RuntimeError("Ranking revalidation requires the original complete preparation")
     if 0 < len(rounds) < 3 and epoch_ms() < rounds[-1]["finished"] + STABILITY_GAP:
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
     if len(rounds) < 3:
@@ -2349,8 +2472,12 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                 speed_filter["liangxin_retry"] = {item.identity for item in ready if item.native_name.startswith("L|")}
         if POKEMON:
             speed_filter["client_target"] = policy["primary"] if policy else CLIENT_HEALTH_URL
+        check_stop(stop_requested)
+        if stop_requested:
+            speed_filter["stop_requested"] = stop_requested
         round_record = collect_round(proxies, args.probes, preparation.get("latest", previous),
                                      health_only=len(rounds) < 2, **speed_filter)
+        check_stop(stop_requested)
         round_record["finished"] = epoch_ms()
     else:
         round_record = preparation["latest"]
@@ -2358,6 +2485,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
         **({"include_pokemon": with_pokemon} if POKEMON else {}))
     if refreshed != source_revision:
         raise NativeUnlockPending("Native source or unlock evidence changed during observation")
+    check_stop(stop_requested)
     round_record["probe_settings"] = stamp
     if len(rounds) < 3:
         rounds.append({
@@ -2376,15 +2504,20 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
     stable = stability_deadlines(rounds, epoch_ms(), args.probes["health"])
     shadow_sample = None
-    if POKEMON and scheduled_slot is not None:
+    if not revalidate and POKEMON and (scheduled_slot is not None or policy):
         try:
             slot_ms, status, history = stability_shadow.record_slot(
-                HOME / stability_shadow.FILENAME, scheduled_slot, rounds, paths.values(),
+                HOME / stability_shadow.FILENAME,
+                scheduled_slot or stability_shadow.observation_slot(rounds[0]["round"]), rounds, paths.values(),
                 chatgpt_shadow_policy(args.probes), args.probes["health"])
         except OSError as error:
+            if policy:
+                raise RuntimeError("ChatGPT ranking history could not be recorded") from error
             SHADOW_LOGGER.warning("ChatGPT stability shadow state_io_error errno=%s", error.errno)
         except ValueError as error:
             reason = str(error)
+            if policy and reason not in {"incomparable_slot", "incomparable_policy"}:
+                raise RuntimeError("Invalid private ChatGPT ranking history") from error
             if reason not in {"incomparable_slot", "incomparable_policy", "invalid_state", "state_limit"}:
                 reason = "invalid_input"
             SHADOW_LOGGER.warning("ChatGPT stability shadow %s", reason)
@@ -2394,7 +2527,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
     if not stable:
         if shadow_sample is not None:
             SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s no_eligible_candidate", shadow_sample[0])
-        preparation_path.unlink()
+        if not revalidate:
+            preparation_path.unlink()
         raise NativeUnlockPending("Completed preparation has no stable path; begin a fresh set of rounds")
     with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
         staging = Path(temporary)
@@ -2410,9 +2544,11 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                                            **({"chatgpt_denied": denied} if policy else {}),
                                            diagnostics=diagnostics["native_ai_non_available"], **census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
+        eligibility["ranking_observations"] = round_record
         ordering = {}
         rejoined = {}
         priority = {}
+        ranking = {}
         previous_priority = previous_release.get("chatgpt_priority", {})
         extra = {}
         if POKEMON:
@@ -2445,6 +2581,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                     effective_url, extra["retain_chatgpt"] = confirmed_chatgpt(previous_release, epoch_ms())
                 extra.update(chatgpt_health_url=effective_url, denied_chatgpt=denied)
                 diagnostics["chatgpt_probe"] = "current" if common_ready else "retained"
+                extra.update(ranking=ranking, ranking_context=ranking_context(
+                    previous_release, args.probes, rounds[-1]["finished"], retained=not common_ready))
             if shadow_sample is not None:
                 extra["shadow_sample"] = shadow_sample
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
@@ -2459,17 +2597,20 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                 diagnostics["optional_source"] = "no_qualified_paths"
         if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(POKEMON_ORDER_KEY):
             # Next eligible round must use new observations, not a replay of three stale passes.
-            preparation_path.unlink()
+            if not revalidate:
+                preparation_path.unlink()
             raise NativeUnlockPending("First Pokemon publication requires at least one qualified SG path")
         if POKEMON and not previous_priority and not ordering.get(CHATGPT_SOURCE_ORDER[CHATGPT_LIANGXIN]):
-            preparation_path.unlink()
+            if not revalidate:
+                preparation_path.unlink()
             raise NativeUnlockPending("First Liangxin publication requires at least one qualified SG path")
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire
-            check_core(staging, kind, "guarded-raw", dump_profile(raw).encode())
-            rendered = guarded_at(raw, wire, epoch_ms())
-            check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode())
+            if not revalidate:
+                check_core(staging, kind, "guarded-raw", dump_profile(raw).encode())
+                rendered = guarded_at(raw, wire, epoch_ms())
+                check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode())
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
         "entry_ipv4_policy": 1,
@@ -2488,8 +2629,13 @@ def build_preview(args, *, native_after=None, scheduled_slot=None):
                          chatgpt_priority=priority)
         if policy:
             candidate.update(chatgpt_health_url=effective_url, chatgpt_baseline_round=previous_release.get("round"))
+            candidate["chatgpt_ranking"] = ranking
+            SHADOW_LOGGER.info("ChatGPT formal ranking reason=%s windows=%s groups=%s",
+                              ranking["reason"], len(ranking["windows"]), ranking["active"])
     candidate["stability"] = {"version": 1, "input": binding, "paths": paths,
                               "rounds": rounds, "snapshots": snapshot_stamp(snapshots)}
+    if revalidate:
+        return candidate
     verify_stability(candidate, args)
     write_state(HOME / "guarded-preview.json", candidate)
     print("private guarded preview", batch, "outage", round_record["outage"],
@@ -2701,6 +2847,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             raise RuntimeError("Native node inventory changed after guarded preview")
         if source_revision != candidate["source_revision"] or sources != candidate["sources"]:
             raise NativeUnlockPending("Native source or unlock evidence changed after guarded preview")
+        if "chatgpt_ranking" in candidate:
+            verify_ranking(candidate, args, rebuild=True)
         if candidate["degraded_sources"]:
             previous = json.loads((HOME / "guarded-release.json").read_bytes())
             now = datetime.now(UTC)
@@ -2727,7 +2875,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             original = {**profile, "proxies": wire[0], "proxy-groups": wire[1]}
             priority = candidate["chatgpt_priority"]["order"] if POKEMON else None
             if guarded_template(original, wire[2], wire[3], pokemon_policy=bool(POKEMON),
-                                chatgpt_priority=priority) != (raw, wire):
+                                chatgpt_priority=priority,
+                                chatgpt_groups=candidate.get("chatgpt_ranking", {}).get("order")) != (raw, wire):
                 raise RuntimeError("Guarded template is not a verified safe base")
             check_core(staging, kind, "guarded-preflight", dump_profile(profile).encode())
 
@@ -2801,6 +2950,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                                     "chatgpt_order", "chatgpt_policy", "chatgpt_rejoined", "chatgpt_priority")})
             if "chatgpt_health_url" in candidate:
                 release_record["chatgpt_health_url"] = candidate["chatgpt_health_url"]
+            if "chatgpt_ranking" in candidate:
+                release_record["chatgpt_ranking"] = candidate["chatgpt_ranking"]
         if download_guard:
             if (RULES / "current").resolve(strict=True).name != candidate["batch"]:
                 raise RuntimeError("Rule batch changed before download admission")
