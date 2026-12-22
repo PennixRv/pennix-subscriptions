@@ -1040,6 +1040,7 @@ def candidate(bundle, proxies, preferred, telegram, domain, geo_origin, *, manag
     return {
         "mode": "rule",
         "ipv6": False,
+        "unified-delay": False,
         "dns": {
             "enable": True, "enhanced-mode": "fake-ip",
             "default-nameserver": ["223.5.5.5", "119.29.29.29"],
@@ -1484,7 +1485,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     service_deadlines = {}
     shadow_inputs = None
     test = {"url": CLIENT_HEALTH_URL, "interval": 300, "lazy": False, "expected-status": 204}
-    chatgpt_test = test if chatgpt_health_url is None else {**test, "url": chatgpt_health_url}
+    chatgpt_test = {**test, "url": chatgpt_health_url or CLIENT_HEALTH_URL, "timeout": 5000}
     auto_groups = []
 
     def test_pool(name, members, kind="url-test", *, chatgpt=False):
