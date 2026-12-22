@@ -10,6 +10,22 @@ import stability_shadow as shadow
 
 
 class RankingBindingTest(unittest.TestCase):
+    def test_own_admission_advance_keeps_bound_prior_qualification_without_extending_it(self):
+        with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
+            previous = {"round": 1, "batch": "old", "chatgpt_health_url": "https://fixture.test/"}
+            files = {
+                p.DOWNLOAD_ADMISSION: {"round": 2, "batch": "new"},
+                "pending-release.json": {"admission_round": 2, "candidate": {"chatgpt_baseline_round": 1}},
+                "guarded-stability.json": {"chatgpt_baseline": {
+                    "release": p.snapshot_stamp(previous), "url": previous["chatgpt_health_url"],
+                    "members": {p.CHATGPT_SG: {"a": 100, "b": 200}}}},
+            }
+            for name, contents in files.items():
+                (p.HOME / name).write_text(json.dumps(contents))
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {p.CHATGPT_SG: {"b": 200}})
+            (p.HOME / "pending-release.json").unlink()
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {})
+
     def test_promotion_replays_frozen_history_confirmation_observations_and_all_profiles(self):
         with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
             pools = [*p.CHATGPT_PRIORITY, p.CHATGPT_DASHO]

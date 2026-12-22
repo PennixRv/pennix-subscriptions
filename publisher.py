@@ -2215,7 +2215,16 @@ def confirmed_chatgpt(release, now):
     try:
         admission = json.loads((HOME / DOWNLOAD_ADMISSION).read_bytes())
         if (admission["round"], admission["batch"]) != (release["round"], release["batch"]):
-            return old_url, {}
+            # Our admission advances before confirmation; retain only the independently captured old deadlines.
+            pending = json.loads((HOME / "pending-release.json").read_bytes())
+            preparation = json.loads((HOME / "guarded-stability.json").read_bytes())
+            baseline = preparation["chatgpt_baseline"]
+            if (pending["admission_round"] != admission["round"]
+                    or pending["candidate"]["chatgpt_baseline_round"] != release["round"]
+                    or baseline["release"] != snapshot_stamp(release) or baseline["url"] != old_url):
+                return old_url, {}
+            return old_url, {pool: {identity: until for identity, until in members.items() if until > now}
+                             for pool, members in baseline["members"].items()}
         profiles = {(row["kind"]): row["wire"] for row in admission["profiles"].values()}
         if set(profiles) != set(DOWNLOAD_PROFILES):
             return old_url, {}
@@ -2422,6 +2431,10 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
             if not with_pokemon:
                 preparation["optional_source"] = diagnostics.get("optional_source", "unconfirmed_source_or_census")
     rounds = preparation["rounds"]
+    if POKEMON and policy and "chatgpt_baseline" not in preparation:
+        old_url, old_members = confirmed_chatgpt(previous_release, epoch_ms())
+        preparation["chatgpt_baseline"] = {"release": snapshot_stamp(previous_release),
+                                          "url": old_url, "members": old_members}
     if revalidate and len(rounds) != 3:
         raise RuntimeError("Ranking revalidation requires the original complete preparation")
     if 0 < len(rounds) < 3 and epoch_ms() < rounds[-1]["finished"] + STABILITY_GAP:
