@@ -167,16 +167,28 @@ class ProfileTest(unittest.TestCase):
         identity = explicit_paths([NODE])[NODE["name"]][1]
         receipt = {"dasho": ("receipt", now - timedelta(minutes=3), now - timedelta(minutes=1))}
         base = dict(source="dasho", unlock_check_at=measured, latency_check_at=measured,
-                    delay_status="success", delay_time=999, landing_ip="8.8.8.8",
+                    delay_status="success", delay_time=1499, landing_ip="8.8.8.8",
                     unlock_summary=json.dumps({"providers": [
                         {"provider": provider, "status": "available", "region": "US"}
                         for provider in ("openai", "gemini", "claude")]}))
         with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
-            for delta, expected in (({}, ["openai"]), ({"delay_time": 1000}, []),
+            for delta, expected in (({}, ["openai"]), ({"delay_time": 1000}, ["openai"]),
+                                    ({"delay_time": 1500}, []), ({"delay_time": True}, []),
+                                    ({"delay_status": "unknown"}, []),
                                     ({"latency_check_at": now.isoformat()}, [])):
                 result = publisher.native_ai_observations([NODE], {"d": NODE["name"]}, {"d": base | delta},
                                                          now, batch=receipt, exits={identity: "8.8.4.4"})
                 self.assertEqual([item.metric for item in result], expected)
+            for region in ("SG", "US"):
+                row = base | {"unlock_summary": json.dumps({"providers": [
+                    {"provider": "openai", "status": "available", "region": region}]})}
+                denied = set()
+                result = publisher.native_ai_observations(
+                    [NODE], {"d": NODE["name"]}, {"d": row}, now, batch=receipt,
+                    exits={identity: "8.8.4.4"}, chatgpt_denied=denied)
+                self.assertEqual([item.result for item in result],
+                                 ["success" if region == "US" else "failed"])
+                self.assertEqual(NODE["name"] in denied, region != "US")
 
     def test_liangxin_native_openai_requires_same_window_but_not_same_ip(self):
         now = datetime(2026, 12, 20, 10, 55, tzinfo=UTC)

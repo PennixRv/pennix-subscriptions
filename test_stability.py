@@ -110,6 +110,70 @@ class StabilityTest(unittest.TestCase):
         self.assertEqual(len(preparation["rounds"]), 1)
         self.assertFalse((self.home / "guarded-preview.json").exists())
 
+    def test_complete_unpublished_preparation_rechecks_recovered_optional_source(self):
+        pokemon = {"source": "optional"}
+        accepted = self.home / "guarded-release.json"
+        accepted.write_text(json.dumps({"pokemon_integration": True}))
+        path = self.home / "guarded-stability.json"
+        with (
+            patch.object(publisher, "POKEMON", pokemon),
+            patch.object(publisher, "read_withdrawals", return_value={"paths": {}, "revision": 0}),
+            patch.object(publisher, "enabled_airports", return_value=()),
+        ):
+            with self.assertRaises(publisher.StabilityPending):
+                publisher.build_preview(self.args)
+            initial = json.loads(path.read_bytes())
+            self.assertFalse(initial["pokemon"])
+            self.clock += STABILITY_GAP
+            combined = self.sources | {"optional": {"input": "recovered", "at": "fixture"}}
+            for count, expected_choice, expected_rounds in ((1, False, 2), (3, None, 1)):
+                state = deepcopy(initial)
+                state["rounds"] *= count
+                path.write_text(json.dumps(state))
+                def inputs(*args, **kwargs):
+                    sources = self.sources if kwargs["include_pokemon"] is False else combined
+                    return self.members, ("task",), sources, [], "same-revision"
+                with patch.object(publisher, "guarded_inputs", side_effect=inputs) as reads:
+                    with self.assertRaises(publisher.StabilityPending):
+                        publisher.build_preview(self.args)
+                self.assertIs(reads.call_args_list[0].kwargs["include_pokemon"], expected_choice)
+                current = json.loads(path.read_bytes())
+                self.assertEqual(len(current["rounds"]), expected_rounds)
+                self.assertEqual(current["pokemon"], count == 3)
+                self.assertEqual(current["input"] == initial["input"], count != 3)
+
+    def test_native_latency_policy_change_invalidates_prepared_candidate_not_probe_history(self):
+        with patch.object(publisher, "POKEMON", {"source": "optional"}):
+            current = publisher.stability_binding(self.paths, self.sources, self.args.probes)
+            with patch.object(publisher, "DASHO_NATIVE_MAX_MS", 1000):
+                self.assertNotEqual(current, publisher.stability_binding(
+                    self.paths, self.sources, self.args.probes))
+
+    def test_first_complete_source_publication_allows_empty_chatgpt_pools(self):
+        self.sources["optional"] = {"input": "optional", "at": "fixture"}
+        for source in self.sources.values():
+            source["chatgpt_full_census"] = True
+        with (
+            patch.object(publisher, "POKEMON", {"source": "optional"}),
+            patch.object(publisher, "read_withdrawals", return_value={"paths": {}, "revision": 0}),
+            patch.object(publisher, "enabled_airports", return_value=()),
+            patch.object(publisher, "guarded_inputs", side_effect=lambda *a, **kw: (
+                self.members, dict.fromkeys(self.sources, ("task",)), self.sources, [], "same-revision")),
+        ):
+            candidate = self.prepare()
+        self.assertTrue(candidate["pokemon_integration"])
+        self.assertTrue(candidate["pokemon_present"])
+        self.assertEqual(candidate["diagnostics"]["optional_source"], "no_qualified_paths")
+        for wire in candidate["snapshots"].values():
+            self.assertTrue(wire[0])
+            self.assertFalse(any(wire[3].get(pool) for pool in (
+                *publisher.CHATGPT_PRIORITY, publisher.CHATGPT_DASHO)))
+        for raw in candidate["templates"].values():
+            wire = candidate["snapshots"][raw["x-home-snapshot"]]
+            rendered = publisher.guarded_at(raw, wire, self.clock)
+            group = next(row for row in rendered["proxy-groups"] if row["name"] == publisher.CHATGPT)
+            self.assertEqual(group["proxies"], ["REJECT"])
+
     def test_released_path_consumed_only_when_qualified_and_keeps_order_next_round(self):
         self.nodes.extend(self.nodes[0] | {"name": f"D|{index}", "port": 450 + index} for index in (2, 3))
         self.paths = {name: row[1] for name, row in explicit_paths(self.nodes).items()}

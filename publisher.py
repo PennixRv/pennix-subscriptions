@@ -81,6 +81,7 @@ CHATGPT_LIANGXIN = f"{CHATGPT} Liangxin"
 CHATGPT_DASHO = f"{CHATGPT} Dasho"
 CHATGPT_PRIORITY = (CHATGPT_SG, CHATGPT_LIANGXIN)
 CHATGPT_POLICY = 3
+DASHO_NATIVE_MAX_MS = 1500
 # Existing persisted order keys are not group names in the download format.
 POKEMON_ORDER_KEY = "🤖 ChatGPT · Pokemon|SG"
 CHATGPT_SOURCE_ORDER = {f"{CHATGPT} {source}": f"🤖 ChatGPT · {source}" for source in ("Dasho", "Liangxin")}
@@ -966,7 +967,8 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 latency_at = native_time(row["latency_check_at"])
                 latency = row["delay_time"]
                 if ((dasho_openai and not dasho_full_census) or receipt is None or row["delay_status"] != "success"
-                        or type(latency) not in (int, float) or not 0 < latency < (500 if liangxin_openai else 1000)
+                        or type(latency) not in (int, float)
+                        or not 0 < latency < (500 if liangxin_openai else DASHO_NATIVE_MAX_MS)
                         or latency_at is None or not receipt[1] <= latency_at <= receipt[2]):
                     if detail is not None:
                         detail["reason"] = "native_latency_or_census_rejected"
@@ -2159,6 +2161,7 @@ def preview(args, *, native_after=None, scheduled_slot=None, stop_requested=None
 
 def stability_binding(paths, sources, probes):
     return snapshot_stamp({"policy": CHATGPT_POLICY if POKEMON else 2, "paths": paths, "probes": probes,
+                           **({"dasho_native_max_ms": DASHO_NATIVE_MAX_MS} if POKEMON else {}),
                            "sources": [[name, source["input"], source.get("chatgpt_observed"), source.get("observed")]
                                        for name, source in sorted(sources.items())]})
 
@@ -2402,7 +2405,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                    and preparation.get("slot") == slot and preparation.get("rounds")
                    and epoch_ms() < preparation["rounds"][0]["round"] + 12 * HOUR
                    and previous_release.get("round", 0) < preparation["rounds"][-1]["round"])
-    choice = False if POKEMON and uncommitted and preparation.get("pokemon") is False else None
+    choice = (False if POKEMON and uncommitted and len(preparation["rounds"]) < 3
+              and preparation.get("pokemon") is False else None)
     withdrawals = read_withdrawals() if POKEMON else None
     field_fallbacks, field_digests = [], {}
     diagnostics = ({"optional_source": preparation.get("optional_source", "unconfirmed_source_or_census")}
@@ -2437,6 +2441,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
     (proxies, _, _, aliases), registry, source_state = prepared
     with_pokemon = bool(POKEMON and POKEMON["source"] in sources)
     if POKEMON and not with_pokemon:
+        diagnostics.setdefault("optional_source",
+                               preparation.get("optional_source", "unconfirmed_source_or_census"))
         LOGGER.info("Excluded optional source=%s phase=preview source_revision=%s reason=%s",
                     POKEMON["source"], source_revision, diagnostics.get("optional_source", "missing_evidence"))
     if POKEMON and not with_pokemon and not previous_release.get("pokemon_integration"):
@@ -2657,15 +2663,6 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                              for identity in sequence if identity in released})
             if with_pokemon and not ordering.get(POKEMON_ORDER_KEY):
                 diagnostics["optional_source"] = "no_qualified_paths"
-        if POKEMON and not previous_release.get("pokemon_integration") and not ordering.get(POKEMON_ORDER_KEY):
-            # Next eligible round must use new observations, not a replay of three stale passes.
-            if not revalidate:
-                preparation_path.unlink()
-            raise NativeUnlockPending("First Pokemon publication requires at least one qualified SG path")
-        if POKEMON and not previous_priority and not ordering.get(CHATGPT_SOURCE_ORDER[CHATGPT_LIANGXIN]):
-            if not revalidate:
-                preparation_path.unlink()
-            raise NativeUnlockPending("First Liangxin publication requires at least one qualified SG path")
         snapshots = {}
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire
