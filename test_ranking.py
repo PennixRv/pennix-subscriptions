@@ -49,6 +49,10 @@ class RankingBindingTest(unittest.TestCase):
             candidate = {"chatgpt_ranking": decision, "snapshots": {"one": wire}, "round": 3,
                          "chatgpt_order": {}, "templates": {}}
             p.verify_ranking(candidate, args)
+            for key, value in (("source_policy", 2), ("source_policy", True),
+                               ("source_policy", None), ("fallback", p.CHATGPT_LIANGXIN)):
+                with self.subTest(key=key), self.assertRaises(RuntimeError):
+                    p.verify_ranking(candidate | {"chatgpt_ranking": decision | {key: value}}, args)
             for changed in ("history", "observations", "baseline", "projection"):
                 with self.subTest(changed=changed):
                     if changed == "history":

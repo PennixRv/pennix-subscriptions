@@ -27,6 +27,7 @@ MAX_PATHS = 512
 MAX_PAIRS = 16_384
 MAX_DETAILS = 32
 RANKING_VERSION = 1
+SOURCE_POLICY = 1
 PERFORMANCE_FILENAME = "chatgpt-performance.json"
 PERFORMANCE_POLICY = 1
 
@@ -204,12 +205,14 @@ def record_performance(path, slot_ms, rounds, policy, target):
     return "recorded"
 
 
-def suggested_order(history, pools, groups, pokemon, routes, *, performance=None, windows=None):
+def suggested_order(history, pools, groups, pokemon, routes, *, performance=None, windows=None, fallback=None):
     """Rank (report label, private identity, multiplier) rows without mutating formal pools."""
     if performance is not None:
         performance = [{label: slot[identity] for members in pools.values()
                         for label, identity, _ in members if identity in slot} for slot in performance]
     active = [pool for pool in groups if pools[pool]]
+    preferred = [pool for pool in active if pool != fallback]
+    reserve = [pool for pool in active if pool == fallback]
     sizes = {pool: len(members) for pool, members in pools.items()}
     if sum(sizes.values()) > MAX_PATHS:
         return {"status": "comparison_budget_exceeded", "formal_groups": groups,
@@ -217,7 +220,7 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
     tiers = {pool: [[row[0] for row in tier] for _, tier in groupby(
         members, key=lambda row: row[2] if pool == pokemon else None)] for pool, members in pools.items()}
     pair_count = sum(len(tier) * (len(tier) - 1) // 2 for pool in tiers.values() for tier in pool)
-    pair_count += len(active) * (len(active) - 1) // 2
+    pair_count += len(preferred) * (len(preferred) - 1) // 2
     if (len(history) >= 6 or performance is not None) and pair_count > MAX_PAIRS:
         return {"status": "comparison_budget_exceeded", "formal_groups": groups,
                 "formal_group_sizes": sizes, "comparable_slots": len(history), "planned_pairs": pair_count}
@@ -371,8 +374,8 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
             # A multiplier boundary also bounds diversity tie-breaking.
             ordered.extend(diversify(members, lambda name: name, ordered))
         proposed[pool] = ordered
-    group_order = diversify(rank(active, lambda pool: proposed[pool][0], heads=True),
-                            lambda pool: proposed[pool][0])
+    group_order = [*diversify(rank(preferred, lambda pool: proposed[pool][0], heads=True),
+                             lambda pool: proposed[pool][0]), *reserve]
     # Entry and exit evidence are separate; neither implies different operators.
     distinct = {}
     heads = [proposed[group][0] for group in active]
@@ -403,6 +406,12 @@ def formal_decision(context, inputs, pokemon):
     groups = context["groups"]
     if len(groups) != 3 or len(set(groups)) != 3:
         raise ValueError("invalid_group_memory")
+    fallback = context.get("fallback")
+    if fallback is not None:
+        if (fallback not in groups or type(context.get("source_policy")) is not int
+                or context["source_policy"] != SOURCE_POLICY):
+            raise ValueError("invalid_source_policy")
+        groups = [*(group for group in groups if group != fallback), fallback]
     active_before = context["active"]
     if len(set(active_before)) != len(active_before) or not set(active_before) <= set(groups):
         raise ValueError("invalid_active_memory")
@@ -411,10 +420,14 @@ def formal_decision(context, inputs, pokemon):
         raise ValueError("invalid_ranking_pools")
     active = [group for group in active_before if pools[group]]
     active.extend(group for group in groups if pools[group] and group not in active)
+    if fallback is not None:
+        active = [*(group for group in active if group != fallback),
+                  *(group for group in active if group == fallback)]
     baseline = [*active, *(group for group in groups if group not in active)]
     report = suggested_order(context["history"], pools, baseline, pokemon, inputs["routes"],
                              performance=context.get("performance"),
-                             windows=context["windows"] if "performance" in context else None)
+                             windows=context["windows"] if "performance" in context else None,
+                             fallback=fallback)
     members = report.get("suggested_members", {group: [row[0] for row in pools[group]] for group in groups})
     selected = report.get("suggested_groups", active)
     if context.get("retained"):
@@ -435,4 +448,6 @@ def formal_decision(context, inputs, pokemon):
     if "performance" in context:
         decision.update(performance_policy=PERFORMANCE_POLICY, performance_stamp=context["performance_stamp"],
                         performance_comparisons=report.get("performance_comparisons", []))
+    if fallback is not None:
+        decision.update(source_policy=SOURCE_POLICY, fallback=fallback)
     return decision

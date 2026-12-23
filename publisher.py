@@ -1416,7 +1416,8 @@ def report_chatgpt_shadow(sample, order, service_deadlines, identities, rates, p
                 address = observed.exit_ip if observed and observed.result == "success" else None
                 # DNS alone does not show which address the probe reached.
                 routes[label] = (server_ip(host) if isinstance(host, str) else None, address)
-        report = stability_shadow.suggested_order(history, members, order, CHATGPT_SG, routes)
+        report = stability_shadow.suggested_order(history, members, order, CHATGPT_SG, routes,
+                                                 fallback=CHATGPT_DASHO)
         payload = json.dumps(report)
     except (OSError, ValueError, TypeError):
         SHADOW_LOGGER.warning("ChatGPT stability shadow slot_ms=%s report_error", slot_ms)
@@ -2182,6 +2183,10 @@ def ranking_context(previous, probes, at, *, retained=False):
     if old is not None:
         if (not isinstance(old, dict) or type(old.get("version")) is not int
                 or old["version"] != stability_shadow.RANKING_VERSION
+                or ("source_policy" in old and (
+                    type(old["source_policy"]) is not int
+                    or old["source_policy"] != stability_shadow.SOURCE_POLICY
+                    or old.get("fallback") != CHATGPT_DASHO))
                 or not isinstance(old.get("order"), list) or len(old["order"]) != 3
                 or set(old["order"]) != groups or not isinstance(old.get("active"), list)
                 or len(set(old["active"])) != len(old["active"]) or not set(old["active"]) <= groups
@@ -2199,7 +2204,8 @@ def ranking_context(previous, probes, at, *, retained=False):
     context = {"groups": memory, "active": active, "at": at, "baseline_round": previous.get("round"),
             "probe_policy": policy, "history_stamp": snapshot_stamp(slots),
             "history": [row["results"] for row in comparable],
-            "windows": [row["slot_ms"] for row in comparable], "retained": retained}
+            "windows": [row["slot_ms"] for row in comparable], "retained": retained,
+            "source_policy": stability_shadow.SOURCE_POLICY, "fallback": CHATGPT_DASHO}
     if "primary" in probes:
         timings = stability_shadow.read_performance(HOME / stability_shadow.PERFORMANCE_FILENAME)
         by_slot = {row["slot_ms"]: row["milliseconds"] for row in timings if row["probe_policy"] == policy}
@@ -2216,7 +2222,10 @@ def verify_ranking(candidate, args, *, rebuild=False):
     previous = json.loads(previous_path.read_bytes()) if previous_path.exists() else {}
     context = ranking_context(previous, args.probes, decision["at"], retained=decision["retained"])
     observed = json.loads((HOME / "guarded-observations.json").read_bytes())
-    if (decision["baseline_round"] != previous.get("round")
+    if (type(decision.get("source_policy")) is not int
+            or decision["source_policy"] != stability_shadow.SOURCE_POLICY
+            or decision.get("fallback") != CHATGPT_DASHO
+            or decision["baseline_round"] != previous.get("round")
             or decision["inputs"]["observations"] != snapshot_stamp(observed)
             or stability_shadow.formal_decision(context, decision["inputs"], CHATGPT_SG) != decision):
         raise RuntimeError("ChatGPT ranking inputs changed; rebuild the guarded candidate")

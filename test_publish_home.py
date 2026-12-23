@@ -248,7 +248,7 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(observed_priority, priority)
                 report = json.loads(next(line.split(" report=", 1)[1] for line in captured.output
                                          if " report=" in line))
-                self.assertEqual(report["suggested_groups"][0], dasho)
+                self.assertEqual(report["suggested_groups"], expected)
                 self.assertEqual(report["formal_groups"], expected)
                 self.assertEqual(report["backup_entry_exit"]["Pokemon:1/Dasho:1"], ["unknown", "unknown"])
                 self.assertEqual(report["backup_entry_exit"]["Liangxin:1/Dasho:1"], ["different", "unknown"])

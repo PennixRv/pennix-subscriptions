@@ -27,14 +27,17 @@ class PerformanceTest(unittest.TestCase):
 
     def rank(self, timings, history=None):
         return shadow.suggested_order(history or self.history, self.pools, self.groups,
-                                      "Pokemon", self.routes, performance=timings)
+                                      "Pokemon", self.routes, performance=timings, fallback="Dasho")
 
-    def test_all_three_sources_can_promote_when_every_path_passes(self):
+    def test_both_preferred_sources_can_promote_but_faster_dasho_cannot_cross_tier(self):
         for leader in self.ids:
             timings = [{identity: 200 if identity == leader else 600 for identity in self.ids}] * 3
             result = self.rank(timings)
-            self.assertEqual(result["suggested_groups"][0], self.groups[self.ids.index(leader)])
-        self.assertTrue(self.rank(timings)["performance_comparisons"])
+            expected = self.groups[self.ids.index(leader)] if leader != self.ids[2] else "Pokemon"
+            self.assertEqual(result["suggested_groups"], [expected, *(
+                group for group in self.groups[:2] if group != expected), "Dasho"])
+        self.assertTrue(self.rank([{self.ids[0]: 600, self.ids[1]: 200, self.ids[2]: 50}] * 3)[
+            "performance_comparisons"])
 
     def test_jitter_missing_reverse_or_reliability_disadvantage_cannot_promote(self):
         timings = [{self.ids[0]: 600, self.ids[1]: 200, self.ids[2]: 900} for _ in range(3)]
@@ -56,6 +59,7 @@ class PerformanceTest(unittest.TestCase):
 
     def test_recovered_source_exits_tail_after_three_valid_windows(self):
         context = {"groups": self.groups, "active": ["Pokemon", "Dasho"], "at": 5,
+                   "source_policy": shadow.SOURCE_POLICY, "fallback": "Dasho",
                    "baseline_round": 1, "probe_policy": "h" + "a" * 64,
                    "history_stamp": "health", "performance_stamp": "performance",
                    "windows": [i * shadow.SLOT_LENGTH for i in range(3)],
@@ -68,11 +72,11 @@ class PerformanceTest(unittest.TestCase):
                          ["Liangxin", "Pokemon", "Dasho"])
         context["windows"][0] -= shadow.SLOT_LENGTH
         self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"],
-                         ["Pokemon", "Dasho", "Liangxin"])
+                         ["Pokemon", "Liangxin", "Dasho"])
         context["windows"][0] += shadow.SLOT_LENGTH
         context["performance"][1] = {}
         self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"],
-                         ["Pokemon", "Dasho", "Liangxin"])
+                         ["Pokemon", "Liangxin", "Dasho"])
 
     def test_state_keeps_first_samples_separate_and_deduplicates_windows(self):
         with TemporaryDirectory() as temporary:
