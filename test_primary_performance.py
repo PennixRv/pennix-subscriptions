@@ -1,0 +1,172 @@
+import json
+import unittest
+from contextlib import nullcontext
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import node_probe as probe
+import publisher as p
+import stability_shadow as shadow
+from test_publish_home import NODE, explicit_paths, guarded_pair, rule_bundle
+from qualification import HOUR, Observation
+from dataclasses import asdict
+
+
+class PerformanceTest(unittest.TestCase):
+    def setUp(self):
+        self.groups = ["Pokemon", "Liangxin", "Dasho"]
+        self.ids = ["a" * 64, "b" * 64, "c" * 64]
+        self.pools = {name: [(name, identity, None)]
+                      for name, identity in zip(self.groups, self.ids, strict=True)}
+        self.routes = dict.fromkeys(self.groups, (None, None))
+        self.history = [dict.fromkeys(self.ids, "pass") for _ in range(3)]
+
+    def rank(self, timings, history=None):
+        return shadow.suggested_order(history or self.history, self.pools, self.groups,
+                                      "Pokemon", self.routes, performance=timings)
+
+    def test_all_three_sources_can_promote_when_every_path_passes(self):
+        for leader in self.ids:
+            timings = [{identity: 200 if identity == leader else 600 for identity in self.ids}] * 3
+            result = self.rank(timings)
+            self.assertEqual(result["suggested_groups"][0], self.groups[self.ids.index(leader)])
+        self.assertTrue(self.rank(timings)["performance_comparisons"])
+
+    def test_jitter_missing_reverse_or_reliability_disadvantage_cannot_promote(self):
+        timings = [{self.ids[0]: 600, self.ids[1]: 200, self.ids[2]: 900} for _ in range(3)]
+        for fault in ("one_fast", "missing", "reverse", "uncontrolled", "prior_failure"):
+            samples, history = deepcopy(timings), deepcopy(self.history)
+            if fault == "one_fast":
+                samples[0][self.ids[1]] = samples[1][self.ids[1]] = 610
+            elif fault == "missing":
+                del samples[1][self.ids[1]]
+            elif fault == "reverse":
+                samples[1][self.ids[1]] = 800
+            elif fault == "uncontrolled":
+                history[1][self.ids[1]] = "unknown"
+            else:
+                history.insert(0, dict.fromkeys(self.ids, "pass") | {self.ids[1]: "fail"})
+                samples.insert(0, {})
+            with self.subTest(fault=fault):
+                self.assertEqual(self.rank(samples, history)["suggested_groups"], self.groups)
+
+    def test_recovered_source_exits_tail_after_three_valid_windows(self):
+        context = {"groups": self.groups, "active": ["Pokemon", "Dasho"], "at": 5,
+                   "baseline_round": 1, "probe_policy": "h" + "a" * 64,
+                   "history_stamp": "health", "performance_stamp": "performance",
+                   "windows": [i * shadow.SLOT_LENGTH for i in range(3)],
+                   "history": self.history,
+                   "performance": [dict(zip(self.ids, (600, 200, 1000), strict=True))] * 3}
+        inputs = {"pools": {group: [(identity, identity, None)]
+                            for group, identity in zip(self.groups, self.ids, strict=True)},
+                  "routes": dict.fromkeys(self.ids, (None, None)), "observations": "new"}
+        self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"],
+                         ["Liangxin", "Pokemon", "Dasho"])
+        context["windows"][0] -= shadow.SLOT_LENGTH
+        self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"],
+                         ["Pokemon", "Dasho", "Liangxin"])
+        context["windows"][0] += shadow.SLOT_LENGTH
+        context["performance"][1] = {}
+        self.assertEqual(shadow.formal_decision(context, inputs, "Pokemon")["active"],
+                         ["Pokemon", "Dasho", "Liangxin"])
+
+    def test_state_keeps_first_samples_separate_and_deduplicates_windows(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / shadow.PERFORMANCE_FILENAME
+            start, policy, url = 1_000_000, "h" + "d" * 64, "https://primary.test/"
+            rounds = [{"round": start + i * 300_000, "finished": start + i * 300_000 + 20,
+                       "outage": False, "primary": {"url": url, "method": "HEAD", "timeout": 5,
+                       "controlled": True, "samples": {self.ids[0]: ("success", value),
+                                                      self.ids[1]: ("timeout", None)}}}
+                      for i, value in enumerate((.3, .5, .4))]
+            self.assertEqual(shadow.record_performance(path, start, rounds, policy, url), "recorded")
+            saved = path.read_bytes()
+            self.assertEqual(shadow.read_performance(path)[0]["milliseconds"], {self.ids[0]: 400})
+            rounds[0]["primary"]["samples"][self.ids[0]] = ("success", 5.5)
+            self.assertEqual(shadow.record_performance(path, start, rounds, policy, url), "already_recorded")
+            self.assertEqual(path.read_bytes(), saved)
+            for contents in ('{"version":2,"slots":[]}', '{"version":1,"version":1,"slots":[]}',
+                             '{"version":1,"slots":[{"slot_ms":1}]}'):
+                path.write_text(contents)
+                with self.assertRaises(ValueError):
+                    shadow.read_performance(path)
+
+    def test_primary_policy_binds_candidate_to_performance_history(self):
+        with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
+            probes = {"health": ["a", "b"], "timeout": 6, "primary": "https://primary.test/"}
+            context = p.ranking_context({}, probes, 2)
+            path = p.HOME / shadow.PERFORMANCE_FILENAME
+            path.write_text(json.dumps({"version": 1, "slots": [
+                {"slot_ms": 1, "probe_policy": context["probe_policy"], "milliseconds": {}}]}))
+            self.assertNotEqual(p.ranking_context({}, probes, 2)["performance_stamp"],
+                                context["performance_stamp"])
+            self.assertNotEqual(context["probe_policy"], p.chatgpt_shadow_policy(
+                {key: value for key, value in probes.items() if key != "primary"}))
+
+
+class PrimaryProbeTest(unittest.TestCase):
+    def test_first_sample_survives_supplement_and_round_trips_as_json(self):
+        settings = {"health": ["https://a.test/", "https://b.test/"], "timeout": 6,
+                    "primary": "https://primary.test/", "concurrency": 1}
+        identity = explicit_paths([NODE])[NODE["name"]][1]
+        def supplement(paths, settings, endpoints, *args):
+            endpoints[identity]["client_checks"]["https://primary.test/"] = ("success", .1)
+        with (patch.object(probe, "controlled_targets", return_value=settings["health"]),
+              patch.object(probe, "client_health_passes", return_value=True),
+              patch.object(probe, "core_tunnel", return_value=nullcontext(8111)),
+              patch.object(probe, "health_probe", return_value=(
+                  "success", (settings["health"][0], .2), dict.fromkeys(settings["health"], "success"))),
+              patch.object(probe, "client_health", return_value=("timeout", None)) as head,
+              patch.object(probe, "supplement_chatgpt", side_effect=supplement)):
+            record = probe.collect_round([NODE], settings, {}, chatgpt_retry=([], probe.epoch_ms() + 60_000))
+        self.assertEqual(record["primary"]["samples"][identity], ["timeout", None])
+        self.assertEqual(record["health_endpoints"][identity]["client_checks"][settings["primary"]],
+                         ("success", .1))
+        self.assertEqual(record["primary"], json.loads(json.dumps(record["primary"])))
+        self.assertEqual(record["primary"]["path_requests"], 1)
+        head.assert_any_call(settings["primary"], 8111, 5)
+
+    def test_http_success_after_deadline_is_not_success(self):
+        for elapsed, expected in ((4.9, "success"), (5, "timeout"), (5.5, "timeout")):
+            with patch.object(probe, "response", return_value=nullcontext(SimpleNamespace(status=204))), \
+                    patch.object(probe, "monotonic", side_effect=(0, elapsed)):
+                self.assertEqual(probe.client_health("https://primary.test/", 1, 5)[0], expected)
+
+    def test_primary_controls_and_common_cannot_be_conflated(self):
+        base = {"primary": "https://primary.test/", "health": ["https://a.test/", "https://b.test/"],
+                "timeout": 6, "concurrency": 1,
+                "exit": {"trace": "https://trace.test/", "json": "https://geo.test/"},
+                "chatgpt": {"primary": "https://primary.test/", "common": "https://primary.test/",
+                            "backup": "https://backup.test/"}}
+        self.assertEqual(probe.validate_settings(base), base)
+        for changes in ({"primary": "https://a.test/"}, {"timeout": 4},
+                        {"primary": "https://different.test/"}):
+            with self.assertRaises(ValueError):
+                probe.validate_settings(base | changes)
+
+    def test_all_three_profiles_change_only_health_fields(self):
+        now = 6 * HOUR
+        nodes = [NODE | {"name": "D|US|1"}]
+        identity = explicit_paths(nodes)["D|US|1"][1]
+        state = {"outage": False, "records": [asdict(Observation(identity, "health", now, now, "success"))],
+                 "speed": {}, "latencies": {}}
+        with patch.object(p, "ROOT_DNS", {name: {} for name in (*p.ROOTS, p.PHONE)}):
+            old = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now)
+            new = guarded_pair(rule_bundle(), nodes, state, "home.test", "https://geo.home.test", now,
+                               primary_health_url="https://primary.test/")
+        for kind in old:
+            previous = p.guarded_at(*old[kind], now)
+            actual = p.guarded_at(*new[kind], now)
+            self.assertEqual(previous["rules"], actual["rules"])
+            self.assertEqual(previous["proxies"], actual["proxies"])
+            for before, after in zip(previous["proxy-groups"], actual["proxy-groups"], strict=True):
+                if before["type"] in ("fallback", "url-test"):
+                    self.assertEqual(after["url"], "https://primary.test/")
+                    self.assertEqual(after["timeout"], 5000)
+                    self.assertEqual({k: v for k, v in before.items() if k not in ("url", "timeout")},
+                                     {k: v for k, v in after.items() if k not in ("url", "timeout")})
+                else:
+                    self.assertEqual(before, after)

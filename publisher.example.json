@@ -11,6 +11,7 @@
   "native_unlock_job": "Scheduled node census",
   "guard_downloads": false,
   "probes": {
+    "primary": "https://connect.rom.miui.com/generate_204",
     "health": ["https://health1.example.org/generate_204", "https://health2.example.net/generate_204"],
     "exit": {
       "trace": "https://trace.example.net/cdn-cgi/trace",

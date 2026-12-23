@@ -457,6 +457,9 @@ class ProfileTest(unittest.TestCase):
                                  landing_ip="8.8.8.8", unlock_check_at=start.isoformat(), unlock_summary="{}")}
             args = db, members, cycle + timedelta(minutes=50), cycle
             self.assertEqual(publisher.pokemon_inputs(*args)[0], ("job", start, end))
+            with self.assertRaises(publisher.NativeUnlockPending):
+                publisher.pokemon_inputs(*args, primary_url="new-target")
+            self.assertEqual(publisher.pokemon_inputs(*args, primary_url="latency")[0], ("job", start, end))
             for change in ("UPDATE node_check_profiles SET include_handshake=0",
                            "UPDATE node_check_jobs SET airport_ids='[1,4]'",
                            "UPDATE node_check_profiles SET mode='mihomo'",
