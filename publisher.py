@@ -2883,6 +2883,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                               for kind, target in targets.items()},
                    "script_before": digest_text(initial_script)}
     candidate = pending["candidate"]
+    if recover and not refresh and "chatgpt_ranking" in candidate:
+        # Every recovery check, including stability, must use the transaction's policy.
+        args = argparse.Namespace(**(vars(args) | {"promotion": candidate["chatgpt_ranking"].get("promotion")}))
     if set(candidate["templates"]) != set(targets):
         raise RuntimeError("Guarded preview differs from the configured targets")
     snapshots = candidate["snapshots"]

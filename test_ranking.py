@@ -10,6 +10,35 @@ import stability_shadow as shadow
 
 
 class RankingBindingTest(unittest.TestCase):
+    def test_transaction_freezes_policy_before_stability_and_inventory_rechecks(self):
+        for frozen in ({"percent": 10, "min_ms": 40, "slots": 3}, None):
+            with self.subTest(frozen=frozen), TemporaryDirectory() as temporary:
+                home = Path(temporary)
+                current = {"percent": 25, "min_ms": 200, "slots": 5}
+                args = SimpleNamespace(promotion=current)
+                share = {"id": 1}
+                candidate = {"round": 2, "batch": "fixture",
+                             "templates": {"openclash": {"x-home-snapshot": "fixture"}},
+                             "snapshots": {"fixture": [[], [], {}, {}]},
+                             "chatgpt_ranking": {} if frozen is None else {"promotion": frozen}}
+                (home / "pending-release.json").write_text(json.dumps({
+                    "version": p.GUARDED_TRANSACTION_VERSION, "shares": {"openclash": share},
+                    "candidate": candidate}))
+
+                def stability(candidate, replay_args):
+                    self.assertEqual(replay_args.promotion, frozen)
+                    raise RuntimeError("stability reached before native writes")
+
+                with (patch.object(p, "HOME", home), patch.object(p, "ROOT_DNS", {"openclash": {}}),
+                      patch.object(p, "enabled_airports", return_value=[]),
+                      patch.object(p, "managed_script", return_value=(1, "fixture")),
+                      patch.object(p, "read_subscription", return_value=share),
+                      patch.object(p, "guarded_script", return_value="fixture"),
+                      patch.object(p, "verify_stability", side_effect=stability)):
+                    with self.assertRaisesRegex(RuntimeError, "stability reached"):
+                        p.run_guarded(args, "fixture-key", recover=True)
+                self.assertEqual(args.promotion, current)
+
     def test_own_admission_advance_keeps_bound_prior_qualification_without_extending_it(self):
         with TemporaryDirectory() as temporary, patch.object(p, "HOME", Path(temporary)):
             previous = {"round": 1, "batch": "old", "chatgpt_health_url": "https://fixture.test/"}
