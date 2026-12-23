@@ -25,9 +25,71 @@ class PerformanceTest(unittest.TestCase):
         self.routes = dict.fromkeys(self.groups, (None, None))
         self.history = [dict.fromkeys(self.ids, "pass") for _ in range(3)]
 
-    def rank(self, timings, history=None):
+    def rank(self, timings, history=None, **options):
         return shadow.suggested_order(history or self.history, self.pools, self.groups,
-                                      "Pokemon", self.routes, performance=timings, fallback="Dasho")
+                                      "Pokemon", self.routes, performance=timings, fallback="Dasho", **options)
+
+    def test_environment_defaults_overrides_and_invalid_values(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(p.promotion_environment(), {"percent": 10, "min_ms": 40, "slots": 3})
+            with patch.dict("os.environ", {"CHATGPT_PROMOTION_MIN_PERCENT": "12.5",
+                                         "CHATGPT_PROMOTION_MIN_MS": "0",
+                                         "CHATGPT_PROMOTION_SLOTS": "12"}):
+                self.assertEqual(p.promotion_environment(), {"percent": 12.5, "min_ms": 0, "slots": 12})
+            for key, values in (
+                ("CHATGPT_PROMOTION_MIN_PERCENT", ("", "0", "-1", "100", "nan", "inf", "bad")),
+                ("CHATGPT_PROMOTION_MIN_MS", ("", "-1", "nan", "inf", "bad")),
+                ("CHATGPT_PROMOTION_SLOTS", ("", "0", "-1", "13", "3.0", "nan")),
+            ):
+                for value in values:
+                    with self.subTest(key=key, value=value), patch.dict("os.environ", {key: value}):
+                        with self.assertRaisesRegex(ValueError, "CHATGPT_PROMOTION"):
+                            p.promotion_environment()
+
+    def test_configured_slots_control_overlap_health_continuity_and_diagnostics(self):
+        for count in (1, 2, 3, 12):
+            history = [dict.fromkeys(self.ids, "pass") for _ in range(count)]
+            timings = [dict(zip(self.ids, (400.3, 350.6, 100), strict=True)) for _ in history]
+            windows = [i * shadow.SLOT_LENGTH for i in range(count)]
+            policy = {"percent": 10, "min_ms": 40, "slots": count}
+            with self.subTest(count=count):
+                result = self.rank(timings, history, promotion=policy, windows=windows)
+                self.assertEqual(result["suggested_groups"], ["Liangxin", "Pokemon", "Dasho"])
+                self.assertEqual(len(result["performance_comparisons"][0]["milliseconds"]), count)
+                self.assertEqual(result["promotion"], policy)
+                history[-1][self.ids[1]] = "unknown"
+                self.assertEqual(self.rank(timings, history, promotion=policy, windows=windows)[
+                    "suggested_groups"], self.groups)
+                history[-1][self.ids[1]] = "pass"
+                if count > 1:
+                    windows[-1] += shadow.SLOT_LENGTH
+                    self.assertEqual(self.rank(timings, history, promotion=policy, windows=windows)[
+                        "suggested_groups"], self.groups)
+                    short = self.rank(timings[:-1], history[:-1], promotion=policy)
+                    self.assertEqual(short["status"], "insufficient_slots")
+
+    def test_absolute_and_relative_boundaries_and_legacy_values(self):
+        for percent, minimum, challenger, promoted in (
+                (10, 40, 360, True), (10, 40, 360.001, False),
+                (15, 0, 340, True), (15, 0, 340.001, False),
+                (10, 50, 350.6, False), (20, 50, 350.6, False),
+                (10, 40, 350.6, True)):
+            timings = [dict(zip(self.ids, (400, challenger, 100), strict=True))] * 3
+            policy = {"percent": percent, "min_ms": minimum, "slots": 3}
+            with self.subTest(policy=policy, challenger=challenger):
+                result = self.rank(timings, promotion=policy)
+                self.assertEqual(result["suggested_groups"][0], "Liangxin" if promoted else "Pokemon")
+
+    def test_frozen_promotion_policy_rejects_invalid_storage_values(self):
+        for settings in (
+                {}, shadow.PROMOTION_DEFAULTS | {"extra": 1},
+                shadow.PROMOTION_DEFAULTS | {"percent": True},
+                shadow.PROMOTION_DEFAULTS | {"min_ms": float("nan")},
+                shadow.PROMOTION_DEFAULTS | {"slots": 3.0},
+                shadow.PROMOTION_DEFAULTS | {"slots": 13},
+                shadow.PROMOTION_DEFAULTS | {"slots": True}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                shadow.validate_promotion(settings)
 
     def test_both_preferred_sources_can_promote_but_faster_dasho_cannot_cross_tier(self):
         for leader in self.ids:
@@ -110,6 +172,14 @@ class PerformanceTest(unittest.TestCase):
                                 context["performance_stamp"])
             self.assertNotEqual(context["probe_policy"], p.chatgpt_shadow_policy(
                 {key: value for key, value in probes.items() if key != "primary"}))
+            changed = p.ranking_context({}, probes, 2, promotion={
+                "percent": 5, "min_ms": 20, "slots": 2})
+            original = p.ranking_context({}, probes, 2)
+            self.assertEqual(changed["probe_policy"], original["probe_policy"])
+            self.assertEqual(changed["windows"], original["windows"])
+            self.assertEqual(changed["performance"], original["performance"])
+            self.assertEqual(changed["performance_stamp"], original["performance_stamp"])
+            self.assertNotEqual(changed["promotion"], original["promotion"])
 
 
 class PrimaryProbeTest(unittest.TestCase):

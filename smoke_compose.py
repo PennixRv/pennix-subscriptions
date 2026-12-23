@@ -26,6 +26,8 @@ from qualification import HOUR, Observation
 from node_probe import explicit_paths
 
 path = Path("/app-data/db/sublink.db")
+assert publisher.load_configuration(Path("/run/publisher/config.json")).promotion == {
+    "percent": 10, "min_ms": 40, "slots": 3}
 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
     assert db.execute("SELECT value FROM probe").fetchone() == ("committed to WAL",)
 try:
@@ -123,6 +125,8 @@ def main():
             SUBLINK_DNS_PRIMARY="1.1.1.1", SUBLINK_DNS_SECONDARY="9.9.9.9",
             SUBSCRIPTION_HOST="subscriptions.example.org", RULES_HOST="rules.example.org",
             PUBLISHER_INGRESS_IP="192.0.2.1",
+            CHATGPT_PROMOTION_MIN_PERCENT="10", CHATGPT_PROMOTION_MIN_MS="40",
+            CHATGPT_PROMOTION_SLOTS="3",
         )
         Path(settings["PUBLISHER_KEY"]).write_text("synthetic fixture\n")
         command = ["docker", "compose", "-f", str(base / "docker-compose.yml"), "-p", f"subsmoke-{uuid4().hex}"]
@@ -134,6 +138,18 @@ def main():
         compose("config", "-q")
         config = json.loads(compose("--profile", "download-guard", "config", "--format", "json",
                                     text=True, capture_output=True).stdout)
+        publisher_env = config["services"]["publisher"]["environment"]
+        assert {key: publisher_env[key] for key in (
+            "CHATGPT_PROMOTION_MIN_PERCENT", "CHATGPT_PROMOTION_MIN_MS", "CHATGPT_PROMOTION_SLOTS")} == {
+            "CHATGPT_PROMOTION_MIN_PERCENT": "10", "CHATGPT_PROMOTION_MIN_MS": "40",
+            "CHATGPT_PROMOTION_SLOTS": "3"}
+        overrides = {"CHATGPT_PROMOTION_MIN_PERCENT": "12.5", "CHATGPT_PROMOTION_MIN_MS": "0",
+                     "CHATGPT_PROMOTION_SLOTS": "2"}
+        changed = json.loads(subprocess.run(
+            [*command, "config", "--format", "json"], env=env | overrides,
+            text=True, capture_output=True, timeout=30, check=True).stdout)
+        assert all(changed["services"]["publisher"]["environment"][key] == value
+                   for key, value in overrides.items())
         guard = config["services"]["download-guard"]
         assert guard["read_only"] and guard["image"] == settings["SUBSCRIPTIONS_IMAGE"]
         (state_mount,) = guard["volumes"]

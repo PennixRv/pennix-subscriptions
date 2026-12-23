@@ -30,6 +30,18 @@ RANKING_VERSION = 1
 SOURCE_POLICY = 1
 PERFORMANCE_FILENAME = "chatgpt-performance.json"
 PERFORMANCE_POLICY = 1
+PROMOTION_DEFAULTS = {"percent": 10.0, "min_ms": 40.0, "slots": 3}
+LEGACY_PROMOTION = {"percent": 20.0, "min_ms": 50.0, "slots": 3}
+
+
+def validate_promotion(settings):
+    if (not isinstance(settings, dict) or set(settings) != {"percent", "min_ms", "slots"}
+            or any(type(settings[key]) not in (int, float) or not isfinite(settings[key])
+                   for key in ("percent", "min_ms"))
+            or not 0 < settings["percent"] < 100 or settings["min_ms"] < 0
+            or type(settings["slots"]) is not int or not 1 <= settings["slots"] <= MAX_SLOTS):
+        raise ValueError("Invalid ChatGPT promotion policy")
+    return settings
 
 
 def observation_slot(stamp):
@@ -205,8 +217,10 @@ def record_performance(path, slot_ms, rounds, policy, target):
     return "recorded"
 
 
-def suggested_order(history, pools, groups, pokemon, routes, *, performance=None, windows=None, fallback=None):
+def suggested_order(history, pools, groups, pokemon, routes, *, performance=None, windows=None, fallback=None,
+                    promotion=PROMOTION_DEFAULTS):
     """Rank (report label, private identity, multiplier) rows without mutating formal pools."""
+    required_slots = promotion["slots"]
     if performance is not None:
         performance = [{label: slot[identity] for members in pools.values()
                         for label, identity, _ in members if identity in slot} for slot in performance]
@@ -248,19 +262,21 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
     performance_comparisons = []
 
     def performance_advantage(a, b):
-        if performance is None or len(history) < 3 or len(performance) != len(history):
+        if performance is None or len(history) < required_slots or len(performance) != len(history):
             return False
         if windows is not None and (len(windows) != len(history) or any(
-                b - a != SLOT_LENGTH for a, b in zip(windows[-3:-1], windows[-2:], strict=True))):
+                b - a != SLOT_LENGTH for a, b in zip(
+                    windows[-required_slots:][:-1], windows[-required_slots:][1:], strict=True))):
             return False
         if counts[a]["fail"] > counts[b]["fail"]:
             return False
-        recent = 7 << (len(history) - 3)
+        recent = ((1 << required_slots) - 1) << (len(history) - required_slots)
         if votes[a][0] & recent != recent or votes[b][0] & recent != recent:
             return False
-        for timings in performance[-3:]:
+        for timings in performance[-required_slots:]:
             first, second = timings.get(a), timings.get(b)
-            if first is None or second is None or second - first < max(50, second * .2):
+            if (first is None or second is None
+                    or second - first < max(promotion["min_ms"], second * promotion["percent"] / 100)):
                 return False
         return True
 
@@ -281,14 +297,14 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
         for x, y in combinations(original, 2):
             a, b = label(x), label(y)
             overlap, wins, losses = compare(a, b)
-            if overlap < 3:
+            if overlap < (min(3, required_slots) if performance is not None else 3):
                 reason = "insufficient_overlap"
             elif wins and losses:
                 reason = "reverse_conflict"
-            elif len(history) >= 6 and wins >= 2:
+            elif len(history) >= 6 and overlap >= 3 and wins >= 2:
                 reason = "incumbent_strong_advantage"
                 edges[y].add(x)
-            elif len(history) >= 6 and losses >= 2:
+            elif len(history) >= 6 and overlap >= 3 and losses >= 2:
                 reason = "challenger_strong_advantage"
                 edges[x].add(y)
                 blockers[y] -= 1
@@ -305,7 +321,7 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
             if "performance_advantage" in reason and len(performance_comparisons) < MAX_DETAILS:
                 performance_comparisons.append({
                     "reason": reason, "pair": [a, b],
-                    "milliseconds": [[row[a], row[b]] for row in performance[-3:]],
+                    "milliseconds": [[row[a], row[b]] for row in performance[-required_slots:]],
                 })
             if heads:
                 head_comparisons.append({"reason": reason, "pairs": [[a, b, overlap, wins, losses]]})
@@ -349,7 +365,8 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
             if count >= 3:
                 while (end < len(remaining) and votes[label(remaining[end])] == signature
                        and (performance is None or all(
-                           row.get(first) == row.get(label(remaining[end])) for row in performance[-3:]))):
+                           row.get(first) == row.get(label(remaining[end]))
+                           for row in performance[-required_slots:]))):
                     end += 1
             segment, remaining = remaining[:end], remaining[end:]
             selected = [routes.get(label(item), (None, None)) for item in result]
@@ -386,7 +403,7 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
         distinct[f"{a}/{b}"] = [
             "unknown" if x is None or y is None else "shared" if x == y else "different"
             for x, y in zip(routes[a], routes[b], strict=True)]
-    minimum = 3 if performance is not None else 6
+    minimum = required_slots if performance is not None else 6
     status = ("no_eligible_candidate" if not group_order else "insufficient_slots" if len(history) < minimum
               else "evaluated" if reasons["promoted"] or reasons["cycle"]
               else "no_strong_advantage" if pair_count > reasons["insufficient_overlap"]
@@ -397,7 +414,8 @@ def suggested_order(history, pools, groups, pokemon, routes, *, performance=None
             "pair_reasons": dict(reasons), "within_group_retained_examples": retained_example,
             "comparison_details_omitted": details_omitted, "backup_entry_exit": distinct}
     if performance is not None:
-        report.update(performance_policy=PERFORMANCE_POLICY, performance_comparisons=performance_comparisons)
+        report.update(performance_policy=PERFORMANCE_POLICY, performance_comparisons=performance_comparisons,
+                      promotion=promotion)
     return report
 
 
@@ -427,7 +445,7 @@ def formal_decision(context, inputs, pokemon):
     report = suggested_order(context["history"], pools, baseline, pokemon, inputs["routes"],
                              performance=context.get("performance"),
                              windows=context["windows"] if "performance" in context else None,
-                             fallback=fallback)
+                             fallback=fallback, promotion=context.get("promotion", LEGACY_PROMOTION))
     members = report.get("suggested_members", {group: [row[0] for row in pools[group]] for group in groups})
     selected = report.get("suggested_groups", active)
     if context.get("retained"):
@@ -450,4 +468,6 @@ def formal_decision(context, inputs, pokemon):
                         performance_comparisons=report.get("performance_comparisons", []))
     if fallback is not None:
         decision.update(source_policy=SOURCE_POLICY, fallback=fallback)
+    if "promotion" in context:
+        decision["promotion"] = context["promotion"]
     return decision

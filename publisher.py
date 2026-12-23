@@ -157,6 +157,22 @@ SOURCE_INCOMPLETE = "。本次获取或转换不完整，已保留未匹配的�
 NATIVE_MAX_AGE = timedelta(hours=7)
 
 
+def promotion_environment():
+    try:
+        settings = {
+            "percent": float(os.environ.get("CHATGPT_PROMOTION_MIN_PERCENT",
+                                           stability_shadow.PROMOTION_DEFAULTS["percent"])),
+            "min_ms": float(os.environ.get("CHATGPT_PROMOTION_MIN_MS",
+                                          stability_shadow.PROMOTION_DEFAULTS["min_ms"])),
+            "slots": int(os.environ.get("CHATGPT_PROMOTION_SLOTS",
+                                       stability_shadow.PROMOTION_DEFAULTS["slots"])),
+        }
+        return stability_shadow.validate_promotion(settings)
+    except (ValueError, OverflowError) as error:
+        raise ValueError("Invalid CHATGPT_PROMOTION_MIN_PERCENT, CHATGPT_PROMOTION_MIN_MS or "
+                         "CHATGPT_PROMOTION_SLOTS environment") from error
+
+
 def load_configuration(path):
     global API, PREFIX, ROOT_DNS, PC_TUN_MTU, SOURCES, POKEMON, INVENTORY_CIDR
     config = json.loads(path.read_bytes())
@@ -215,7 +231,7 @@ def load_configuration(path):
         raise ValueError("ChatGPT dedicated probes require the guarded three-source publisher")
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
                               verify_origin=config["verify_origin"], guard_downloads=guard_downloads,
-                              probes=probes)
+                              probes=probes, promotion=promotion_environment())
 
 
 @contextmanager
@@ -2182,7 +2198,7 @@ def chatgpt_shadow_policy(probes):
     return snapshot_stamp(parts)
 
 
-def ranking_context(previous, probes, at, *, retained=False):
+def ranking_context(previous, probes, at, *, retained=False, promotion=stability_shadow.PROMOTION_DEFAULTS):
     slots = stability_shadow.read_slots(HOME / stability_shadow.FILENAME)
     policy = chatgpt_shadow_policy(probes)
     comparable = [row for row in slots if at - stability_shadow.WINDOW <= row["slot_ms"] <= at
@@ -2216,6 +2232,8 @@ def ranking_context(previous, probes, at, *, retained=False):
             "history": [row["results"] for row in comparable],
             "windows": [row["slot_ms"] for row in comparable], "retained": retained,
             "source_policy": stability_shadow.SOURCE_POLICY, "fallback": CHATGPT_DASHO}
+    if promotion is not None:
+        context["promotion"] = promotion
     if "primary" in probes:
         timings = stability_shadow.read_performance(HOME / stability_shadow.PERFORMANCE_FILENAME)
         by_slot = {row["slot_ms"]: row["milliseconds"] for row in timings if row["probe_policy"] == policy}
@@ -2224,13 +2242,20 @@ def ranking_context(previous, probes, at, *, retained=False):
     return context
 
 
-def verify_ranking(candidate, args, *, rebuild=False):
+def verify_ranking(candidate, args, *, rebuild=False, recover=False):
     decision = candidate.get("chatgpt_ranking")
     if decision is None:
         return  # Legacy pending transactions must remain recoverable.
+    if recover:
+        # A transaction replays its frozen policy, including pre-env records.
+        args = argparse.Namespace(**(vars(args) | {"promotion": decision.get("promotion")}))
+    promotion = getattr(args, "promotion", stability_shadow.PROMOTION_DEFAULTS)
+    if promotion is not None:
+        stability_shadow.validate_promotion(promotion)
     previous_path = HOME / "guarded-release.json"
     previous = json.loads(previous_path.read_bytes()) if previous_path.exists() else {}
-    context = ranking_context(previous, args.probes, decision["at"], retained=decision["retained"])
+    context = ranking_context(previous, args.probes, decision["at"], retained=decision["retained"],
+                              promotion=promotion)
     observed = json.loads((HOME / "guarded-observations.json").read_bytes())
     if (type(decision.get("source_policy")) is not int
             or decision["source_policy"] != stability_shadow.SOURCE_POLICY
@@ -2647,7 +2672,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                 extra.update(chatgpt_health_url=effective_url, denied_chatgpt=denied)
                 diagnostics["chatgpt_probe"] = "current" if common_ready else "retained"
                 extra.update(ranking=ranking, ranking_context=ranking_context(
-                    previous_release, args.probes, rounds[-1]["finished"], retained=not common_ready))
+                    previous_release, args.probes, rounds[-1]["finished"], retained=not common_ready,
+                    promotion=getattr(args, "promotion", stability_shadow.PROMOTION_DEFAULTS)))
             if shadow_sample is not None:
                 extra["shadow_sample"] = shadow_sample
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
@@ -2915,7 +2941,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         if source_revision != candidate["source_revision"] or sources != candidate["sources"]:
             raise NativeUnlockPending("Native source or unlock evidence changed after guarded preview")
         if "chatgpt_ranking" in candidate:
-            verify_ranking(candidate, args, rebuild=True)
+            verify_ranking(candidate, args, rebuild=True, recover=recover and not refresh)
         if candidate["degraded_sources"]:
             previous = json.loads((HOME / "guarded-release.json").read_bytes())
             now = datetime.now(UTC)
