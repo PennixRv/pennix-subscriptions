@@ -898,6 +898,7 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
     paths = explicit_paths(proxies)
     exits = exits or {}
     latest = {}
+    latest_details = {}
     verdicts = {}
     for source, name in aliases.items():
         row = members[source]
@@ -990,8 +991,14 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             prior = latest.get(key)
             if prior is None or stamp > prior.observed_at:
                 latest[key] = item
+                if detail is not None and provider == "openai":
+                    latest_details[name] = dict(detail)
             elif stamp == prior.observed_at and item != prior:
                 latest[key] = Observation(identity, provider, stamp, stamp, "failed", native_name=name)
+                if detail is not None and provider == "openai":
+                    latest_details[name] = dict(detail, reason="native_conflicting_results")
+    if path_diagnostics is not None:
+        path_diagnostics.update(latest_details)
     if chatgpt_denied is not None:
         chatgpt_denied.update(name for name, (_, denied) in verdicts.items() if denied)
     return list(latest.values())

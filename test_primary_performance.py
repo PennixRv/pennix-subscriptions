@@ -113,6 +113,44 @@ class PerformanceTest(unittest.TestCase):
 
 
 class PrimaryProbeTest(unittest.TestCase):
+    def test_duplicate_native_alias_diagnostics_follow_the_selected_observation(self):
+        now = datetime.now(UTC)
+        stamp = now - timedelta(minutes=2)
+        node = NODE | {"name": "Pokemon|SG|1"}
+        base = {"source": "pokemon", "unlock_check_at": stamp.isoformat(),
+                "latency_check_at": stamp.isoformat(), "delay_time": 474,
+                "delay_status": "success", "landing_ip": "192.0.2.1",
+                "unlock_summary": json.dumps({"providers": [
+                    {"provider": "openai", "status": "available", "region": "SG"}]})}
+        variants = {
+            "slow": base | {"delay_time": 1471},
+            "later": base | {"delay_time": 476, "unlock_check_at": (
+                stamp + timedelta(seconds=1)).isoformat(),
+                "latency_check_at": (stamp + timedelta(seconds=1)).isoformat()},
+            "conflict": base | {"delay_time": 475},
+        }
+        with patch.object(p, "POKEMON", {"source": "pokemon"}):
+            for kind, other in variants.items():
+                for reverse in (False, True):
+                    rows = {"valid": base, kind: other}
+                    if reverse:
+                        rows = dict(reversed(list(rows.items())))
+                    diagnostics = {}
+                    result = p.native_ai_observations(
+                        [node], dict.fromkeys(rows, node["name"]), rows, now,
+                        batch={"pokemon": ("batch", now - timedelta(minutes=3), now - timedelta(minutes=1))},
+                        prospective=True, path_diagnostics=diagnostics)
+                    with self.subTest(kind=kind, reverse=reverse):
+                        self.assertEqual(len(result), 1)
+                        if kind == "conflict":
+                            self.assertEqual(result[0].result, "failed")
+                            self.assertEqual(diagnostics[node["name"]]["reason"], "native_conflicting_results")
+                        else:
+                            self.assertEqual(result[0].result, "success")
+                            self.assertEqual(diagnostics[node["name"]]["reason"], "native_openai_qualified")
+                            self.assertEqual(diagnostics[node["name"]]["latency_ms"],
+                                             476 if kind == "later" else 474)
+
     def test_native_threshold_rejection_remains_explainable_without_endpoint_data(self):
         now = datetime.now(UTC)
         stamp = (now - timedelta(minutes=2)).isoformat()
