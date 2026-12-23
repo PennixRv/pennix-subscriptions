@@ -893,7 +893,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
 
 def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=None,
                            dasho_full_census=True, liangxin_full_census=False, diagnostics=None,
-                           chatgpt_denied=None, prospective=False):
+                           chatgpt_denied=None, prospective=False, path_diagnostics=None):
     paths = explicit_paths(proxies)
     exits = exits or {}
     latest = {}
@@ -901,6 +901,12 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
     for source, name in aliases.items():
         row = members[source]
         expiry = age_window(row["unlock_check_at"], now)
+        detail = None
+        if path_diagnostics is not None and name in paths and (
+                name in path_diagnostics or len(path_diagnostics) < stability_shadow.MAX_PATHS):
+            detail = {"identity": paths[name][1], "reason": "native_evidence_missing_or_expired",
+                      "latency_ms": row.get("delay_time"), "latency_status": row.get("delay_status")}
+            path_diagnostics[name] = detail
         if name not in paths or expiry is None:
             continue
         path, identity = paths[name]
@@ -945,12 +951,16 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                         or row["delay_status"] != "success" or type(latency) not in (int, float)
                         or not 0 < latency < 500 or latency_at is None
                         or not receipt[1] <= latency_at <= receipt[2]):
+                    if detail is not None:
+                        detail["reason"] = "native_latency_or_path_binding_rejected"
                     continue
                 expiry = min(expiry, age_window(row["latency_check_at"], now) or 0)
             dasho_openai = POKEMON and name.startswith("D|") and provider == "openai"
             liangxin_openai = liangxin_full_census and name.startswith("L|") and provider == "openai"
             if (receipt is not None and observed and row["landing_ip"] and observed != row["landing_ip"]
                     and not (dasho_openai or liangxin_openai)):
+                if detail is not None:
+                    detail["reason"] = "native_exit_binding_rejected"
                 continue
             if dasho_openai or liangxin_openai:
                 latency_at = native_time(row["latency_check_at"])
@@ -958,6 +968,8 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 if ((dasho_openai and not dasho_full_census) or receipt is None or row["delay_status"] != "success"
                         or type(latency) not in (int, float) or not 0 < latency < (500 if liangxin_openai else 1000)
                         or latency_at is None or not receipt[1] <= latency_at <= receipt[2]):
+                    if detail is not None:
+                        detail["reason"] = "native_latency_or_census_rejected"
                     continue
                 stamp = min(expiry, age_window(row["latency_check_at"], now) or 0) - 12 * HOUR
                 if stamp <= 0:
@@ -967,6 +979,8 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
             status = ("success" if status == "available"
                       and (not (optional or liangxin_openai) or region == "SG")
                       and (not dasho_openai or region == "US") else "failed")
+            if detail is not None and provider == "openai":
+                detail["reason"] = "native_openai_qualified" if status == "success" else "native_openai_or_region_rejected"
             # The measured path can be shared, but native unlock belongs to this source alias.
             key = name, provider
             item = Observation(identity, provider, stamp, stamp, status, region, native_name=name,
@@ -2563,10 +2577,14 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         census = {"dasho_full_census": sources[SOURCES[0]]["chatgpt_full_census"],
                   "liangxin_full_census": sources[SOURCES[1]]["chatgpt_full_census"]} if POKEMON else {}
         diagnostics["native_ai_non_available"] = {}
+        if "primary" in args.probes:
+            diagnostics["chatgpt_native_paths"] = {}
         denied = set()
         native_ai = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
                                            batch=batch_receipt, exits=exits,
                                            **({"chatgpt_denied": denied} if policy else {}),
+                                           **({"path_diagnostics": diagnostics["chatgpt_native_paths"]}
+                                              if "primary" in args.probes else {}),
                                            diagnostics=diagnostics["native_ai_non_available"], **census)
         eligibility = {**round_record, "records": [*round_record["records"], *(asdict(o) for o in native_ai)]}
         eligibility["ranking_observations"] = round_record
@@ -2613,6 +2631,16 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         configs = guarded_pair(bundle, proxies, eligibility, args.domain, args.geo_origin,
                                epoch_ms(), operators=source_operators(aliases),
                                region_hints=source_regions(aliases), stable=stable, **extra)
+        if "primary" in args.probes and POKEMON:
+            for name, detail in diagnostics["chatgpt_native_paths"].items():
+                identity = detail["identity"]
+                endpoint = round_record.get("health_endpoints", {}).get(identity, {})
+                detail.update(stable=identity in stable, explicitly_denied=name in denied,
+                              withdrawn=withdrawals["paths"].get(identity, {}).get("state") == "withdrawn",
+                              primary_head=endpoint.get("client_checks", {}).get(
+                                  args.probes["primary"], ("unknown", None))[0],
+                              pools=[pool for pool, sequence in ranking.get("members", {}).items()
+                                     if identity in sequence])
         if POKEMON:
             rejoined.update({identity: release_rows[identity]
                              for pool, sequence in ordering.items()

@@ -13,6 +13,7 @@ import stability_shadow as shadow
 from test_publish_home import NODE, explicit_paths, guarded_pair, rule_bundle
 from qualification import HOUR, Observation
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 
 
 class PerformanceTest(unittest.TestCase):
@@ -108,6 +109,23 @@ class PerformanceTest(unittest.TestCase):
 
 
 class PrimaryProbeTest(unittest.TestCase):
+    def test_native_threshold_rejection_remains_explainable_without_endpoint_data(self):
+        now = datetime.now(UTC)
+        stamp = (now - timedelta(minutes=2)).isoformat()
+        diagnostics = {}
+        node = NODE | {"name": "Pokemon|SG|1"}
+        with patch.object(p, "POKEMON", {"source": "pokemon"}):
+            self.assertEqual(p.native_ai_observations(
+                [node], {"original": node["name"]}, {"original": {
+                    "source": "pokemon", "unlock_check_at": stamp, "latency_check_at": stamp,
+                    "delay_time": 500, "delay_status": "success", "landing_ip": "192.0.2.1",
+                    "unlock_summary": json.dumps({"providers": [
+                        {"provider": "openai", "status": "available", "region": "SG"}]})}},
+                now, batch={"pokemon": ("batch", now - timedelta(minutes=3), now - timedelta(minutes=1))},
+                prospective=True, path_diagnostics=diagnostics), [])
+        self.assertEqual(diagnostics[node["name"]]["reason"], "native_latency_or_path_binding_rejected")
+        self.assertNotIn("192.0.2.1", json.dumps(diagnostics))
+
     def test_first_sample_survives_supplement_and_round_trips_as_json(self):
         settings = {"health": ["https://a.test/", "https://b.test/"], "timeout": 6,
                     "primary": "https://primary.test/", "concurrency": 1}
