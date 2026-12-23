@@ -2,6 +2,8 @@
 
 import json
 import re
+from math import isfinite
+from statistics import median
 from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations, groupby
@@ -25,6 +27,8 @@ MAX_PATHS = 512
 MAX_PAIRS = 16_384
 MAX_DETAILS = 32
 RANKING_VERSION = 1
+PERFORMANCE_FILENAME = "chatgpt-performance.json"
+PERFORMANCE_POLICY = 1
 
 
 def observation_slot(stamp):
@@ -134,8 +138,77 @@ def record_slot(path, slot, rounds, paths, policy, health_urls):
     return slot_ms, status, history
 
 
-def suggested_order(history, pools, groups, pokemon, routes):
+def read_performance(path):
+    """Keep new timings separate from the recovery writer's binary history."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+    except FileNotFoundError:
+        return []
+    if len(data) > MAX_BYTES:
+        raise ValueError("state_limit")
+    try:
+        document = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid_performance_state") from None
+    if (not isinstance(document, dict) or set(document) != {"version", "slots"}
+            or type(document["version"]) is not int or document["version"] != 1
+            or not isinstance(document["slots"], list) or len(document["slots"]) > MAX_SLOTS):
+        raise ValueError("invalid_performance_state")
+    prior = 0
+    for row in document["slots"]:
+        if (not isinstance(row, dict) or set(row) != {"slot_ms", "probe_policy", "milliseconds"}
+                or type(row["slot_ms"]) is not int or row["slot_ms"] <= prior
+                or not isinstance(row["probe_policy"], str) or not POLICY_ID.fullmatch(row["probe_policy"])
+                or not isinstance(row["milliseconds"], dict) or len(row["milliseconds"]) > MAX_PATHS
+                or any(not PATH_ID.fullmatch(identity) or type(value) not in (int, float)
+                       or not isfinite(value) or not 0 < value < 5000
+                       for identity, value in row["milliseconds"].items())):
+            raise ValueError("invalid_performance_state")
+        prior = row["slot_ms"]
+    return document["slots"]
+
+
+def record_performance(path, slot_ms, rounds, policy, target):
+    slots = read_performance(path)
+    existing = next((row for row in slots if row["slot_ms"] == slot_ms), None)
+    if existing is not None:
+        if existing["probe_policy"] != policy:
+            raise ValueError("incomparable_policy")
+        return "already_recorded"
+    if (type(slot_ms) is not int or slot_ms <= 0 or len(rounds) != 3
+            or (slots and slots[-1]["slot_ms"] > slot_ms)
+            or any(not slot_ms <= row["round"] <= row["finished"] <= slot_ms + SLOT_LENGTH
+                   for row in rounds)):
+        raise ValueError("incomparable_slot")
+    milliseconds = {}
+    probes = [row.get("primary", {}) for row in rounds]
+    if all(row.get("url") == target and row.get("method") == "HEAD"
+           and row.get("timeout") == 5 and row.get("controlled") is True
+           and original["outage"] is False for row, original in zip(probes, rounds, strict=True)):
+        identities = set.intersection(*(set(row["samples"]) for row in probes))
+        if len(identities) > MAX_PATHS:
+            raise ValueError("state_limit")
+        for identity in sorted(identities):
+            samples = [row["samples"][identity] for row in probes]
+            if all(status == "success" and type(seconds) in (int, float)
+                   and isfinite(seconds) and 0 < seconds < 5 for status, seconds in samples):
+                milliseconds[identity] = median(seconds * 1000 for _, seconds in samples)
+    slots = [row for row in [*slots, {"slot_ms": slot_ms, "probe_policy": policy,
+                                     "milliseconds": milliseconds}]
+             if slot_ms - WINDOW <= row["slot_ms"]][-MAX_SLOTS:]
+    document = {"version": 1, "slots": slots}
+    if len(json.dumps(document, separators=(",", ":")).encode()) + 1 > MAX_BYTES:
+        raise ValueError("state_limit")
+    write_state(path, document)
+    return "recorded"
+
+
+def suggested_order(history, pools, groups, pokemon, routes, *, performance=None, windows=None):
     """Rank (report label, private identity, multiplier) rows without mutating formal pools."""
+    if performance is not None:
+        performance = [{label: slot[identity] for members in pools.values()
+                        for label, identity, _ in members if identity in slot} for slot in performance]
     active = [pool for pool in groups if pools[pool]]
     sizes = {pool: len(members) for pool, members in pools.items()}
     if sum(sizes.values()) > MAX_PATHS:
@@ -145,7 +218,7 @@ def suggested_order(history, pools, groups, pokemon, routes):
         members, key=lambda row: row[2] if pool == pokemon else None)] for pool, members in pools.items()}
     pair_count = sum(len(tier) * (len(tier) - 1) // 2 for pool in tiers.values() for tier in pool)
     pair_count += len(active) * (len(active) - 1) // 2
-    if len(history) >= 6 and pair_count > MAX_PAIRS:
+    if (len(history) >= 6 or performance is not None) and pair_count > MAX_PAIRS:
         return {"status": "comparison_budget_exceeded", "formal_groups": groups,
                 "formal_group_sizes": sizes, "comparable_slots": len(history), "planned_pairs": pair_count}
 
@@ -169,6 +242,24 @@ def suggested_order(history, pools, groups, pokemon, routes):
     details_used = 0
     retained_example = {}
     details_omitted = 0
+    performance_comparisons = []
+
+    def performance_advantage(a, b):
+        if performance is None or len(history) < 3 or len(performance) != len(history):
+            return False
+        if windows is not None and (len(windows) != len(history) or any(
+                b - a != SLOT_LENGTH for a, b in zip(windows[-3:-1], windows[-2:], strict=True))):
+            return False
+        if counts[a]["fail"] > counts[b]["fail"]:
+            return False
+        recent = 7 << (len(history) - 3)
+        if votes[a][0] & recent != recent or votes[b][0] & recent != recent:
+            return False
+        for timings in performance[-3:]:
+            first, second = timings.get(a), timings.get(b)
+            if first is None or second is None or second - first < max(50, second * .2):
+                return False
+        return True
 
     def explain(reason, pairs):
         nonlocal details_used, details_omitted
@@ -180,7 +271,7 @@ def suggested_order(history, pools, groups, pokemon, routes):
         details_omitted += max(0, len(pairs) - remaining)
 
     def rank(original, label, *, heads=False):
-        if len(history) < 6 or len(original) < 2:
+        if (len(history) < 6 and performance is None) or len(original) < 2:
             return original
         edges = {item: set() for item in original}
         blockers = {item: i for i, item in enumerate(original)}
@@ -191,16 +282,28 @@ def suggested_order(history, pools, groups, pokemon, routes):
                 reason = "insufficient_overlap"
             elif wins and losses:
                 reason = "reverse_conflict"
-            elif wins >= 2:
+            elif len(history) >= 6 and wins >= 2:
                 reason = "incumbent_strong_advantage"
                 edges[y].add(x)
-            elif losses >= 2:
+            elif len(history) >= 6 and losses >= 2:
                 reason = "challenger_strong_advantage"
+                edges[x].add(y)
+                blockers[y] -= 1
+            elif losses == 0 and performance_advantage(a, b):
+                reason = "incumbent_performance_advantage"
+                edges[y].add(x)
+            elif wins == 0 and performance_advantage(b, a):
+                reason = "challenger_performance_advantage"
                 edges[x].add(y)
                 blockers[y] -= 1
             else:
                 reason = "advantage_below_threshold"
             reasons[reason] += 1
+            if "performance_advantage" in reason and len(performance_comparisons) < MAX_DETAILS:
+                performance_comparisons.append({
+                    "reason": reason, "pair": [a, b],
+                    "milliseconds": [[row[a], row[b]] for row in performance[-3:]],
+                })
             if heads:
                 head_comparisons.append({"reason": reason, "pairs": [[a, b, overlap, wins, losses]]})
             elif reason in {"reverse_conflict", "insufficient_overlap", "advantage_below_threshold"}:
@@ -241,7 +344,9 @@ def suggested_order(history, pools, groups, pokemon, routes):
             count = (signature[0] | signature[1]).bit_count()
             end = 1
             if count >= 3:
-                while end < len(remaining) and votes[label(remaining[end])] == signature:
+                while (end < len(remaining) and votes[label(remaining[end])] == signature
+                       and (performance is None or all(
+                           row.get(first) == row.get(label(remaining[end])) for row in performance[-3:]))):
                     end += 1
             segment, remaining = remaining[:end], remaining[end:]
             selected = [routes.get(label(item), (None, None)) for item in result]
@@ -278,15 +383,19 @@ def suggested_order(history, pools, groups, pokemon, routes):
         distinct[f"{a}/{b}"] = [
             "unknown" if x is None or y is None else "shared" if x == y else "different"
             for x, y in zip(routes[a], routes[b], strict=True)]
-    status = ("no_eligible_candidate" if not group_order else "insufficient_slots" if len(history) < 6
+    minimum = 3 if performance is not None else 6
+    status = ("no_eligible_candidate" if not group_order else "insufficient_slots" if len(history) < minimum
               else "evaluated" if reasons["promoted"] or reasons["cycle"]
               else "no_strong_advantage" if pair_count > reasons["insufficient_overlap"]
               else "insufficient_overlap")
-    return {"status": status, "comparable_slots": len(history), "formal_groups": groups,
+    report = {"status": status, "comparable_slots": len(history), "formal_groups": groups,
             "suggested_groups": group_order, "formal_members": formal, "suggested_members": proposed,
             "counts": counts, "comparisons": decisions, "group_comparisons": head_comparisons,
             "pair_reasons": dict(reasons), "within_group_retained_examples": retained_example,
             "comparison_details_omitted": details_omitted, "backup_entry_exit": distinct}
+    if performance is not None:
+        report.update(performance_policy=PERFORMANCE_POLICY, performance_comparisons=performance_comparisons)
+    return report
 
 
 def formal_decision(context, inputs, pokemon):
@@ -303,7 +412,9 @@ def formal_decision(context, inputs, pokemon):
     active = [group for group in active_before if pools[group]]
     active.extend(group for group in groups if pools[group] and group not in active)
     baseline = [*active, *(group for group in groups if group not in active)]
-    report = suggested_order(context["history"], pools, baseline, pokemon, inputs["routes"])
+    report = suggested_order(context["history"], pools, baseline, pokemon, inputs["routes"],
+                             performance=context.get("performance"),
+                             windows=context["windows"] if "performance" in context else None)
     members = report.get("suggested_members", {group: [row[0] for row in pools[group]] for group in groups})
     selected = report.get("suggested_groups", active)
     if context.get("retained"):
@@ -313,7 +424,7 @@ def formal_decision(context, inputs, pokemon):
     # Dormant positions are memory only; a returning group cannot displace a survivor.
     iterator = iter(selected)
     memory = [next(iterator) if group in active else group for group in groups]
-    return {"version": RANKING_VERSION, "at": context["at"], "baseline_round": context["baseline_round"],
+    decision = {"version": RANKING_VERSION, "at": context["at"], "baseline_round": context["baseline_round"],
             "probe_policy": context["probe_policy"], "history_stamp": context["history_stamp"],
             "windows": context["windows"], "order": memory, "active": selected,
             "members": members, "reason": report["status"],
@@ -321,3 +432,7 @@ def formal_decision(context, inputs, pokemon):
             "pair_reasons": report.get("pair_reasons", {}), "retained": bool(context.get("retained")),
             "backup_entry_exit": report.get("backup_entry_exit", {}),
             "inputs": inputs}
+    if "performance" in context:
+        decision.update(performance_policy=PERFORMANCE_POLICY, performance_stamp=context["performance_stamp"],
+                        performance_comparisons=report.get("performance_comparisons", []))
+    return decision

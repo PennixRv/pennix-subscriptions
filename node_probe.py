@@ -188,7 +188,10 @@ def client_health(url, port, timeout):
     started = monotonic()
     try:
         with response(url, port, timeout, method="HEAD") as message:
-            return ("success" if message.status == 204 else f"http_{message.status}", monotonic() - started)
+            elapsed = monotonic() - started
+            if elapsed >= timeout:
+                return "timeout", None
+            return ("success" if message.status == 204 else f"http_{message.status}", elapsed)
     except TimeoutError:
         return "timeout", None
     except (OSError, http.client.HTTPException):
@@ -389,7 +392,8 @@ def collect_node(name, path, identity, settings, started):
         for url in settings["client_health"]:
             check_stop(requested)
             if endpoints.get(url) == "success" or (url == settings.get("client_target") and health == "success"):
-                checks[url] = client_health(url, port, settings["timeout"])
+                checks[url] = client_health(url, port, min(5, settings["timeout"])
+                                            if url == settings.get("primary") else settings["timeout"])
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"],
                                 **({"stop_requested": requested} if requested else {}))
@@ -586,6 +590,9 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         settings = {**settings, "_stop_requested": stop_requested}
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
+    client_target = settings.get("primary", client_target)
+    def head_budget(url):
+        return min(5, settings["timeout"]) if url == settings.get("primary") else settings["timeout"]
     configured = explicit_paths(proxies)
     paths, entry_counts = ipv4_probe_paths(configured, settings["concurrency"], settings["timeout"],
                                          **({"stop_requested": stop_requested} if stop_requested else {}))
@@ -617,7 +624,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         client_before = []
         for url in client_targets:
             check_stop(stop_requested)
-            if client_health_passes(url, None, settings["timeout"]):
+            if client_health_passes(url, None, head_budget(url)):
                 client_before.append(url)
         client_checks = list(client_before)
         if client_target and client_target not in client_checks:
@@ -654,7 +661,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     controlled = set(before) & set(after)
     record["health_controls"] = [url for url in settings["health"] if url in controlled]
     client_after = {url for url in client_targets if (url in controlled or url == client_target)
-                    and client_health_passes(url, None, settings["timeout"])}
+                    and client_health_passes(url, None, head_budget(url))}
     record["client_health_controls"] = [url for url in client_before if url in client_after]
     if client_target:
         record["client_head_control"] = {
@@ -662,6 +669,15 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
             "after": client_target in client_after,
         }
     record["health_endpoints"] = endpoints
+    if "primary" in settings:
+        target = settings["primary"]
+        record["primary"] = {
+            "url": target, "method": "HEAD", "timeout": head_budget(target),
+            "controlled": target in client_before and target in client_after,
+            "path_requests": sum(target in row["client_checks"] for row in endpoints.values()),
+            "samples": {identity: list(row["client_checks"].get(target, ("unknown", None)))
+                        for identity, row in endpoints.items()},
+        }
     for row in endpoints.values():
         states = row["states"]
         for url in settings["health"]:
@@ -839,7 +855,7 @@ def validate_settings(settings):
 
     if not isinstance(settings, dict) or not {"health", "timeout", "concurrency"} <= set(settings):
         raise ValueError("Missing health probe settings")
-    if set(settings) - {"health", "timeout", "concurrency", "exit", "speed", "chatgpt"}:
+    if set(settings) - {"health", "timeout", "concurrency", "exit", "speed", "chatgpt", "primary"}:
         raise ValueError("Unknown probe settings")
     if (type(settings["concurrency"]) is not int or not 1 <= settings["concurrency"] <= 12
             or not 1 <= settings["timeout"] <= 30):
@@ -862,6 +878,17 @@ def validate_settings(settings):
         dedicated = {url(policy[key], "ChatGPT") for key in ("primary", "backup")}
         if len(dedicated) != 2 or dedicated & used:
             raise ValueError("ChatGPT targets cannot share ordinary control hosts")
+    if "primary" in settings:
+        if settings["timeout"] < 5:
+            raise ValueError("Primary HEAD requires its complete five-second budget")
+        host = url(settings["primary"], "primary")
+        independent = [*settings["health"], *settings.get("exit", {}).values()]
+        if "chatgpt" in settings:
+            if settings["primary"] != settings["chatgpt"]["common"]:
+                raise ValueError("Primary and ChatGPT common targets must agree")
+            independent.append(settings["chatgpt"]["backup"])
+        if host in {url(value, "control") for value in independent}:
+            raise ValueError("Primary target cannot share independent control hosts")
     if "speed" in settings:
         speed = settings["speed"]
         if (type(speed["budget"]) is not int or not speed["size"] <= speed["budget"] <= 4 * 1024 ** 3
