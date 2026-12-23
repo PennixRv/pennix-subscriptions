@@ -47,6 +47,9 @@ services:
     environment:
       PUBLISH_SCHEDULE_ENABLED: "${PUBLISH_SCHEDULE_ENABLED:-0}"
       PUBLISH_SCHEDULE_MODE: "${PUBLISH_SCHEDULE_MODE:-legacy}"
+      CHATGPT_PROMOTION_MIN_PERCENT: "${CHATGPT_PROMOTION_MIN_PERCENT-10}"
+      CHATGPT_PROMOTION_MIN_MS: "${CHATGPT_PROMOTION_MIN_MS-40}"
+      CHATGPT_PROMOTION_SLOTS: "${CHATGPT_PROMOTION_SLOTS-3}"
     extra_hosts:
       - "${SUBSCRIPTION_HOST:?subscription hostname required}=${PUBLISHER_INGRESS_IP:?ingress address required}"
       - "${RULES_HOST:?rules hostname required}=${PUBLISHER_INGRESS_IP:?ingress address required}"
