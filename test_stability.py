@@ -64,6 +64,18 @@ class StabilityTest(unittest.TestCase):
             self.clock += STABILITY_GAP
         return publisher.build_preview(self.args, **kwargs)
 
+    def test_primary_migration_preserves_ordinary_throughput_rotation(self):
+        identity = next(iter(self.paths.values()))
+        previous = {
+            "probe_settings": publisher.snapshot_stamp(self.args.probes),
+            "speed": {identity: {"observed_at": self.clock, "rate": 1000000}},
+        }
+        (self.home / "guarded-observations.json").write_text(json.dumps(previous))
+        self.args.probes["primary"] = "https://connect.rom.miui.com/generate_204"
+        with self.assertRaises(publisher.StabilityPending):
+            publisher.build_preview(self.args)
+        self.assertEqual(self.collect.call_args.args[2], previous)
+
     def test_optional_rendering_drift_restarts_with_required_sources_only_after_integration(self):
         pokemon = {"source": "optional", "job": "optional-census"}
         required = (self.members, ("task",), self.sources, [], "required-revision")

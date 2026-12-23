@@ -2446,7 +2446,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
     path = HOME / "guarded-observations.json"
     previous = json.loads(path.read_bytes()) if path.exists() else {}
     # Dedicated HEAD results and exits do not carry between rounds or reset ordinary throughput rotation.
-    comparable = {key: value for key, value in args.probes.items() if key not in {"exit", "chatgpt"}}
+    comparable = {key: value for key, value in args.probes.items() if key not in {"exit", "chatgpt", "primary"}}
     if "speed" in comparable:
         comparable["speed"] = {key: value for key, value in comparable["speed"].items()
                                if key != "retest_block_sha256"}
