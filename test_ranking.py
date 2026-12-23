@@ -59,6 +59,14 @@ class RankingBindingTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ranking inputs changed"):
                 p.verify_ranking(legacy, args)
             p.verify_ranking(legacy, changed_args, recover=True)
+            (p.HOME / "guarded-stability.json").write_text('{"slot":null}')
+            for frozen in (candidate, legacy):
+                with self.subTest(legacy=frozen is legacy), patch.object(
+                        p, "build_preview", return_value=frozen) as rebuild:
+                    p.verify_ranking(frozen, changed_args, recover=True, rebuild=True)
+                    replay_args = rebuild.call_args.args[0]
+                    self.assertEqual(replay_args.promotion,
+                                     frozen["chatgpt_ranking"].get("promotion"))
             for key, value in (("source_policy", 2), ("source_policy", True),
                                ("source_policy", None), ("fallback", p.CHATGPT_LIANGXIN)):
                 with self.subTest(key=key), self.assertRaises(RuntimeError):

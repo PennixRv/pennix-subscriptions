@@ -172,6 +172,14 @@ class PerformanceTest(unittest.TestCase):
                                 context["performance_stamp"])
             self.assertNotEqual(context["probe_policy"], p.chatgpt_shadow_policy(
                 {key: value for key, value in probes.items() if key != "primary"}))
+            changed = p.ranking_context({}, probes, 2, promotion={
+                "percent": 5, "min_ms": 20, "slots": 2})
+            original = p.ranking_context({}, probes, 2)
+            self.assertEqual(changed["probe_policy"], original["probe_policy"])
+            self.assertEqual(changed["windows"], original["windows"])
+            self.assertEqual(changed["performance"], original["performance"])
+            self.assertEqual(changed["performance_stamp"], original["performance_stamp"])
+            self.assertNotEqual(changed["promotion"], original["promotion"])
 
 
 class PrimaryProbeTest(unittest.TestCase):
