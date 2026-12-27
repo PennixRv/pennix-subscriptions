@@ -380,6 +380,14 @@ class ProfileTest(unittest.TestCase):
                                  [*priority_pools[::-1], dasho] if not denied else [priority_pools[0], dasho])
                 self.assertEqual(group(publisher.guarded_at(raw, wire, now + 1000), publisher.CHATGPT)["proxies"],
                                  ["REJECT"])
+        wrong_country = deepcopy(unknown)
+        for row in wrong_country["records"]:
+            if row["metric"] == "exit" and row["identity"] == ids[OTHER["name"]]:
+                row.update(result="unknown", exit_country="US", exit_checks={"trace": "US", "json": "http_429"})
+        rejected = guarded_pair(rule_bundle(), nodes, wrong_country, "home.test", "https://geo.home.test",
+                                now, priority={}, chatgpt_health_url=health, retain_chatgpt=held, **common_options)
+        for raw, wire in rejected.values():
+            self.assertNotIn(priority_pools[1], group(publisher.guarded_at(raw, wire, now), publisher.CHATGPT)["proxies"])
 
         for row in records:
             if row["metric"] == "exit" and row["identity"] == ids[OTHER["name"]]:
@@ -425,7 +433,8 @@ class ProfileTest(unittest.TestCase):
                                                          now, batch=receipt, exits={identity: exit_ip})
                 self.assertEqual([item.metric for item in result], ["openai"] * expected)
 
-        for status, expected in (("unknown", set()), ("error", set()), ("restricted", {node["name"]})):
+        for status, expected in (("unknown", {node["name"]}), ("error", {node["name"]}),
+                                 ("restricted", {node["name"]})):
             denials = set()
             sample = base | {"delay_time": 900, "unlock_summary": json.dumps(
                 {"providers": [{"provider": "openai", "status": status, "region": "SG"}]})}
@@ -434,6 +443,12 @@ class ProfileTest(unittest.TestCase):
                     [node], {"p": node["name"]}, {"p": sample}, now, batch=receipt,
                     chatgpt_denied=denials), [])
             self.assertEqual(denials, expected)
+        denials = set()
+        sample = base | {"delay_time": 500, "unlock_summary": '{"providers":[]}'}
+        with patch.object(publisher, "POKEMON", {"source": "pokemon"}):
+            self.assertEqual(publisher.native_ai_observations(
+                [node], {"p": node["name"]}, {"p": sample}, now, batch=receipt, chatgpt_denied=denials), [])
+        self.assertEqual(denials, {node["name"]})
 
     def test_pokemon_native_job_must_bind_full_source_and_preserve_probe_settings(self):
         cycle = datetime(2026, 12, 17, 10, tzinfo=UTC)
@@ -882,6 +897,60 @@ class ProfileTest(unittest.TestCase):
                     self.assertNotEqual(changed[1:], before[1:])
                     before = changed
             release = publisher.HOME / "guarded-release.json"
+            model = [{"source": source, "id": f"source-{index}", "prefix": ("D", "L")[index], "required": True}
+                     for index, source in enumerate(sources)]
+            model.append({"source": "extra", "id": "extra", "prefix": "extra", "required": False})
+            db.execute("INSERT INTO airports(id,name,enabled,success_count,last_run_time) VALUES(3,'extra',1,1,?)",
+                       ((source_at + timedelta(seconds=3)).isoformat(),))
+            db.execute("INSERT INTO subcription_airports VALUES(3,1)")
+            db.execute("INSERT INTO nodes(id,source_id,link,link_name,content_hash,latency_check_at,unlock_check_at)"
+                       " VALUES(4,3,'d','extra-node','hd',?,?)", (unlock_at.isoformat(), unlock_at.isoformat()))
+            task("extra-source", "extra", "sub_update", "completed", source_at, message=complete)
+            db.commit()
+            with patch.multiple(publisher, SOURCE_MODEL=model, SOURCES=(*sources, "extra")):
+                identity = publisher.source_model_stamp()
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "current full unlock census"):
+                    inputs()
+                db.execute("UPDATE tasks SET total=4,result=? WHERE id='r1'",
+                           (json.dumps(json.loads(result) | {"total": 4}),))
+                db.execute("UPDATE node_check_jobs SET airport_ids='[1,2]'")
+                db.commit()
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "scope or settings"):
+                    inputs()
+                db.execute("UPDATE node_check_jobs SET airport_ids='[1,2,3]'")
+                db.commit()
+                model_proof = inputs()[2]
+                release.write_text(json.dumps({"source_model": identity, "sources": model_proof,
+                                               "source_integrations": {
+                                                   name: publisher.source_binding(name) for name in (*sources, "extra")}}))
+                model[0]["id"] = "replacement"
+                with self.assertRaisesRegex(publisher.NativeUnlockPending, "new native source commit"):
+                    inputs()
+                model[0]["id"] = "source-0"
+                task("optional-failure", "extra", "sub_update", "error",
+                     source_at + timedelta(minutes=5), message="fixture")
+                db.execute("UPDATE airports SET url='changed' WHERE id=3")
+                db.commit()
+                absent, _, present, _, _ = inputs()
+                self.assertEqual(set(absent), {"one", "two", "three"})
+                self.assertEqual(set(present), set(sources))
+                model.append({"source": "disabled", "id": "disabled", "prefix": "disabled",
+                              "required": False, "enabled": False})
+                self.assertEqual(set(inputs()[0]), {"one", "two", "three"})
+                model.pop()
+                release.write_text(json.dumps({"source_model": identity,
+                                               "sources": {name: model_proof[name] for name in sources}}))
+                with self.assertRaises(publisher.NativeUnlockPending):
+                    inputs()
+                db.execute("DELETE FROM tasks WHERE id='optional-failure'")
+                db.execute("DELETE FROM tasks WHERE id='extra-source'")
+                db.execute("DELETE FROM nodes WHERE id=4")
+                db.execute("DELETE FROM subcription_airports WHERE airport_id=3")
+                db.execute("DELETE FROM airports WHERE id=3")
+                db.execute("UPDATE tasks SET total=3,result=? WHERE id='r1'",
+                           (json.dumps(json.loads(result) | {"total": 3}),))
+                db.execute("UPDATE node_check_jobs SET airport_ids='[1,2]'")
+                db.commit()
             release.write_text(json.dumps({"sources": proof}))
             db.execute("UPDATE airports SET node_name_blacklist='changed' WHERE id=1")
             db.commit()
@@ -1717,7 +1786,34 @@ class ReleaseTest(unittest.TestCase):
         write.assert_not_called()
         self.assertFalse(self.journal.exists())
 
+    def test_pending_size_includes_proof_before_any_native_write(self):
+        script = (HERE / "home-managed.js").read_text()
+        (self.home / "shares.json").write_text(json.dumps(self.shares))
+        wire = [[], [], {}, {}]
+        stamp = publisher.snapshot_stamp(wire)
+        candidate = {"round": 1000, "batch": "rules", "entry_ipv4_policy": 1, "padding": "x" * 3000,
+                     "templates": {kind: {"x-home-snapshot": stamp} for kind in self.targets},
+                     "snapshots": {stamp: wire}}
+        (self.home / "guarded-preview.json").write_text(json.dumps(candidate))
+        with (patch.multiple(publisher, enabled_airports=lambda: [1, 2],
+                             read_subscription=lambda name, *a, **kw: self.shares[name],
+                             managed_script=lambda key: (1, script), DOWNLOAD_MAX_BODY=800),
+              patch.object(publisher, "known_legacy_script", return_value=True),
+              patch.object(publisher, "download_admission", return_value={"round": 1000, "batch": "rules",
+                           "profiles": {str(i): {} for i in range(3)}}),
+              patch.object(publisher, "api") as write,
+              self.assertRaisesRegex(RuntimeError, "state size before native writes")):
+            publisher.run_guarded(SimpleNamespace(guard_downloads=True), "key")
+        write.assert_not_called()
+        self.assertFalse(self.journal.exists())
+
     def test_confirmed_recovery_retries_ordinary_reads_without_native_writes(self):
+        self.confirmed_recovery(refresh=False)
+
+    def test_confirmed_refresh_only_retries_readback(self):
+        self.confirmed_recovery(refresh=True)
+
+    def confirmed_recovery(self, *, refresh):
         state = {"records": [], "speed": {}, "latencies": {}, "outage": False}
         guarded = guarded_pair(rule_bundle(), [NODE, OTHER], state, "home.test", "https://geo.home.test", 1000)
         candidate = {"batch": "rules", "round": 1000,
@@ -1728,7 +1824,7 @@ class ReleaseTest(unittest.TestCase):
             publisher.template_path(target).write_text(publisher.dump_profile(candidate["templates"][kind]))
         self.journal.write_text(json.dumps({"version": publisher.GUARDED_TRANSACTION_VERSION,
                                             "candidate": candidate, "shares": self.shares}))
-        receipt = {"batch": "rules", "round": 1000}
+        receipt = {"batch": "rules", "round": 1000, "profiles": {}}
         (self.home / publisher.DOWNLOAD_ADMISSION).write_text(json.dumps(receipt))
         (self.home / "guarded-release.json").write_text(json.dumps(receipt | {"script": publisher.digest_text(script)}))
         opts = SimpleNamespace(verify_origin="https://fixture.test", guard_downloads=True)
@@ -1737,16 +1833,18 @@ class ReleaseTest(unittest.TestCase):
                              managed_script=lambda key: (1, script),
                              download_admission=lambda *a: receipt),
               patch.object(publisher, "api") as write,
+              patch.object(publisher, "build_preview") as rebuild,
               patch.object(publisher, "guarded_readback", side_effect=RuntimeError("not ready")) as readback):
             with self.assertLogs("publisher", level="ERROR"), self.assertRaisesRegex(RuntimeError, "not ready"):
-                publisher.run_guarded(opts, "key", recover=True)
+                publisher.run_guarded(opts, "key", recover=True, refresh=refresh)
             self.assertTrue(self.journal.exists())
             readback.reset_mock(side_effect=True)
-            publisher.run_guarded(opts, "key", recover=True)
+            publisher.run_guarded(opts, "key", recover=True, refresh=refresh)
             self.assertEqual([call.args[1] for call in readback.call_args_list],
                              [row["url"] for row in self.shares.values()])
             self.assertTrue(all(call.kwargs == {"direct": True} for call in readback.call_args_list))
             write.assert_not_called()
+            rebuild.assert_not_called()
         self.assertFalse(self.writes)
         self.assertFalse(self.journal.exists())
 
@@ -1772,15 +1870,21 @@ class ReleaseTest(unittest.TestCase):
             "snapshots": publisher.snapshot_stamp(fresh["snapshots"]),
         }
         old = deepcopy(fresh)
+        old["round"], old["batch"] = clock - 1, "old-rules"
+        old["stability"]["rounds"][-1]["round"] = old["round"]
         old["inventory"] = "outdated"
         old["templates"]["openclash"]["dns"]["fake-ip-filter"].append("+.old.test")
         script_before = "fixture legacy script"
         pending = {"version": publisher.GUARDED_TRANSACTION_VERSION, "candidate": old,
                    "shares": self.shares, "in_flight": "openclash",
+                   "admission_round": old["round"],
+                   "download_proof": {"expires": 9999999, "shares": {"old": "proof"}},
                    "script_before": publisher.digest_text(script_before),
                    "before": {kind: publisher.digest_text(publisher.template_path(name).read_text())
                               for kind, name in self.targets.items()}}
         self.journal.write_text(json.dumps(pending))
+        (self.home / publisher.DOWNLOAD_ADMISSION).write_text(json.dumps({
+            "round": old["round"], "batch": old["batch"]}))
         self.write("key", "openclash.yaml", publisher.dump_profile(old["templates"]["openclash"]), exists=True)
         self.writes.clear()
         script = script_before
@@ -1826,6 +1930,15 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "inventory changed"):
                 publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest())
             self.assertEqual(self.writes, [])
+            saved = self.journal.read_bytes()
+            def reject(candidate):
+                raise RuntimeError("maintenance candidate rejected")
+            with self.assertRaisesRegex(RuntimeError, "maintenance candidate rejected"):
+                publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest(),
+                                      refresh=True, validate_candidate=reject)
+            self.assertEqual(self.journal.read_bytes(), saved)
+            self.assertEqual(self.writes, [])
+            build.reset_mock()
             with (self.assertLogs("publisher", level="INFO") as events,
                   self.assertRaisesRegex(RuntimeError, "stopped at confirm-sources")):
                 publisher.run_guarded(opts, "key", recover=True, settled_digest=self.pending_digest(), refresh=True)
@@ -1835,7 +1948,17 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(attempts.count("confirm-sources"), 2)
             self.assertEqual(json.loads(self.journal.read_bytes())["candidate"]["round"], clock)
             self.assertNotIn("in_flight", json.loads(self.journal.read_bytes()))
+            refreshed = json.loads(self.journal.read_bytes())
+            self.assertEqual((refreshed["admission_round"], refreshed["admission_batch"]),
+                             (old["round"], old["batch"]))
+            self.assertNotIn("download_proof", refreshed)
             self.assertFalse((self.home / "guarded-release.json").exists())
+            locked = 2
+            with self.assertLogs("publisher", level="INFO"), self.assertRaisesRegex(
+                    RuntimeError, "stopped at confirm-sources"):
+                publisher.run_guarded(opts, "key", recover=True, refresh=True)
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(json.loads(self.journal.read_bytes())["admission_batch"], old["batch"])
             locked = 1
             attempts.clear()
             with self.assertLogs("publisher", level="INFO") as events:

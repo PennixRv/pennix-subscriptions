@@ -40,6 +40,10 @@ def publish_cycle(args, key, guarded, *, slot=None, stop_requested=None):
         publisher.check_stop(stop_requested)
         # Once the transaction starts, finish or leave native recoverable pending state.
         publisher.run_guarded(args, key, expected_candidate=candidate)
+        if publisher.SOURCE_MODEL is not None:
+            required = {row["source"] for row in publisher.SOURCE_MODEL if row["enabled"] and row["required"]}
+            return ("verified_sources" if not (candidate["outage"] or candidate.get("degraded_sources"))
+                    and required <= candidate["sources"].keys() else False)
         if not (candidate["outage"] or candidate.get("degraded_sources")) and candidate.get("pokemon_present") is False:
             return "verified_two_sources"
         return not (candidate["outage"] or candidate.get("degraded_sources"))
@@ -59,7 +63,7 @@ def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
         if marker.exists():
             prior = json.loads(marker.read_bytes())
             if (prior["slot"] > slot or (prior["slot"] == slot and
-                    (not guarded or prior["status"] in {"verified", "verified_two_sources"}
+                    (not guarded or prior["status"] in {"verified", "verified_two_sources", "verified_sources"}
                      or now.isoformat() < prior["retry_after"]))):
                 return
         if (home / "pending-release.json").exists():
@@ -91,7 +95,7 @@ def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
             print(f"Scheduled publication stopped: {message}", flush=True)
         else:
             status = "degraded" if result is False else "verified"
-            if result == "verified_two_sources":
+            if result in ("verified_two_sources", "verified_sources"):
                 status = result
             if guarded:
                 release = json.loads((home / "guarded-release.json").read_text()) if (home / "guarded-release.json").exists() else {}

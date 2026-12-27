@@ -44,7 +44,8 @@ class RankingBindingTest(unittest.TestCase):
             previous = {"round": 1, "batch": "old", "chatgpt_health_url": "https://fixture.test/"}
             files = {
                 p.DOWNLOAD_ADMISSION: {"round": 2, "batch": "new"},
-                "pending-release.json": {"admission_round": 2, "candidate": {"chatgpt_baseline_round": 1}},
+                "pending-release.json": {"admission_round": 2, "candidate": {
+                    "chatgpt_baseline_round": 1, "batch": "new"}},
                 "guarded-stability.json": {"chatgpt_baseline": {
                     "release": p.snapshot_stamp(previous), "url": previous["chatgpt_health_url"],
                     "members": {p.CHATGPT_SG: {"a": 100, "b": 200}}}},
@@ -52,6 +53,14 @@ class RankingBindingTest(unittest.TestCase):
             for name, contents in files.items():
                 (p.HOME / name).write_text(json.dumps(contents))
             self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {p.CHATGPT_SG: {"b": 200}})
+            pending = files["pending-release.json"]
+            pending["admission_batch"] = "new"
+            pending["candidate"]["batch"] = "third"
+            (p.HOME / "pending-release.json").write_text(json.dumps(pending))
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {p.CHATGPT_SG: {"b": 200}})
+            pending["admission_batch"] = "unrelated"
+            (p.HOME / "pending-release.json").write_text(json.dumps(pending))
+            self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {})
             (p.HOME / "pending-release.json").unlink()
             self.assertEqual(p.confirmed_chatgpt(previous, 150)[1], {})
 

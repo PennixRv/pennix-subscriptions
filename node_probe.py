@@ -95,16 +95,20 @@ def address_available(host, family, deadline):
         return None
 
 
-def domain_entry(host, timeout=5):
+def domain_entry(host, timeout=5, *, stop_requested=None):
     deadline = monotonic() + timeout
+    check_stop(stop_requested)
     ipv4 = address_available(host, net.AF_INET, deadline)
+    check_stop(stop_requested)
     if ipv4 is True:
         return "ipv4_candidate"
     # A temporary resolver failure, or a missing A without a positive AAAA,
     # does not prove that the entry is IPv6-only.
-    if (ipv4 is False and address_available(host, net.AF_INET6, deadline) is True
-            and address_available(host, net.AF_INET, deadline) is False):
-        return "ipv6_only_dns"
+    if ipv4 is False:
+        ipv6 = address_available(host, net.AF_INET6, deadline)
+        check_stop(stop_requested)
+        if ipv6 is True and address_available(host, net.AF_INET, deadline) is False:
+            return "ipv6_only_dns"
     return "unconfirmed_dns"
 
 
@@ -116,7 +120,7 @@ def ipv4_probe_paths(paths, concurrency, timeout=5, *, stop_requested=None):
                     if server_ip(path[0]["server"]) is None and path[0].get("ip-version") != "ipv6"})
     def classify(host):
         check_stop(stop_requested)
-        return domain_entry(host, timeout)
+        return domain_entry(host, timeout, **({"stop_requested": stop_requested} if stop_requested else {}))
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         resolutions = dict(zip(hosts, executor.map(classify, hosts), strict=True))
@@ -147,7 +151,9 @@ def verified_ipv4_proxies(proxies, verified, now):
 
 
 @contextmanager
-def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None, method="GET"):
+def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds=None, method="GET",
+             stop_requested=None):
+    check_stop(stop_requested)
     address = urlsplit(url)
     if (address.scheme != "https" or not address.hostname or address.username is not None
             or address.fragment or not 0 < timeout <= 60):
@@ -161,8 +167,10 @@ def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds
     with ExitStack() as stack:
         stack.callback(conn.close)
         with ExitStack() as response_budget:
-            bound_connection(conn, response_budget, deadline, ProbeDeadline)
+            bound_connection(conn, response_budget, deadline, ProbeDeadline,
+                             stop_requested=stop_requested, cancelled=ObservationCancelled)
             conn.connect()
+            check_stop(stop_requested)
             if window_seconds is not None:
                 # The body window starts after the response header, not at connect.
                 conn.sock.settimeout(max(timeout, window_seconds + 1))
@@ -174,20 +182,23 @@ def response(url, port, timeout, tls=None, extra_headers=None, *, window_seconds
                 yield received
                 return
         if window_seconds is not None:
-            with interrupt_at(transport, monotonic() + window_seconds, SampleWindowEnded):
+            received.sample_deadline = monotonic() + window_seconds
+            with interrupt_at(transport, received.sample_deadline, SampleWindowEnded,
+                              stop_requested=stop_requested, cancelled=ObservationCancelled):
                 yield received
 
 
-def small_probe(url, port, timeout):
+def small_probe(url, port, timeout, *, stop_requested=None):
     start = monotonic()
-    with response(url, port, timeout) as message:
+    with response(url, port, timeout, **({"stop_requested": stop_requested} if stop_requested else {})) as message:
         return message.status, monotonic() - start
 
 
-def client_health(url, port, timeout):
+def client_health(url, port, timeout, *, stop_requested=None):
     started = monotonic()
     try:
-        with response(url, port, timeout, method="HEAD") as message:
+        with response(url, port, timeout, method="HEAD",
+                      **({"stop_requested": stop_requested} if stop_requested else {})) as message:
             elapsed = monotonic() - started
             if elapsed >= timeout:
                 return "timeout", None
@@ -198,8 +209,8 @@ def client_health(url, port, timeout):
         return "transport_error", None
 
 
-def client_health_passes(url, port, timeout):
-    return client_health(url, port, timeout)[0] == "success"
+def client_health_passes(url, port, timeout, *, stop_requested=None):
+    return client_health(url, port, timeout, **({"stop_requested": stop_requested} if stop_requested else {}))[0] == "success"
 
 
 @dataclass(frozen=True)
@@ -216,7 +227,8 @@ def exit_probe(targets, port, timeout, *, stop_requested=None):
     for format, keys in (("trace", ("ip", "loc")), ("json", ("ip", "country_code"))):
         check_stop(stop_requested)
         try:
-            with response(targets[format], port, timeout) as message:
+            with response(targets[format], port, timeout,
+                          **({"stop_requested": stop_requested} if stop_requested else {})) as message:
                 if message.status != 200:
                     checks[format] = f"http_{message.status}"
                     continue
@@ -285,7 +297,8 @@ def validate_download(size, digest, timeout, minimum_seconds, window_seconds, bl
 
 
 def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None, tls=None, *,
-                     file_size=None, window_seconds=None, block_sha256=None, minimum_bytes=None):
+                     file_size=None, window_seconds=None, block_sha256=None, minimum_bytes=None,
+                     stop_requested=None):
     """Compare only payload authenticated within the declared measurement contract."""
     validate_download(size, digest, timeout, minimum_seconds, window_seconds, block_sha256, minimum_bytes)
     if file_size is not None and (type(file_size) is not int or file_size < size):
@@ -293,6 +306,8 @@ def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None
     expected_range = f"bytes 0-{size - 1}/{file_size}" if file_size else None
     headers = {"Range": f"bytes=0-{size - 1}"} if expected_range else {}
     options = {"window_seconds": window_seconds} if window_seconds is not None else {}
+    if stop_requested:
+        options["stop_requested"] = stop_requested
     start = None
     actual = verified = 0
     reason = ""
@@ -304,10 +319,13 @@ def measure_download(url, port, timeout, size, digest=None, minimum_seconds=None
                     message.getheader("Transfer-Encoding")):
                 reason = "unexpected_response"
                 return Throughput(0, 0.0, False, reason)
-            start = monotonic()
-            body_deadline = start + window_seconds if window_seconds is not None else None
+            body_deadline = (getattr(message, "sample_deadline", None) if window_seconds is not None else None)
+            start = body_deadline - window_seconds if body_deadline is not None else monotonic()
+            if body_deadline is None and window_seconds is not None:
+                body_deadline = start + window_seconds
             hasher = hashlib.sha256()
             while actual < size:
+                check_stop(stop_requested)
                 limit = DOWNLOAD_BLOCK - actual % DOWNLOAD_BLOCK if block_sha256 else DOWNLOAD_BLOCK
                 data = message.read1(min(limit, size - actual))
                 if body_deadline is not None and monotonic() >= body_deadline:
@@ -348,7 +366,8 @@ def health_probe(targets, port, timeout, *, stop_requested=None):
         for target in targets:
             check_stop(stop_requested)
             try:
-                status, duration = small_probe(target, port, timeout)
+                status, duration = small_probe(target, port, timeout,
+                    **({"stop_requested": stop_requested} if stop_requested else {}))
             except (OSError, http.client.HTTPException):
                 results[target] = "failed", None
             else:
@@ -367,7 +386,8 @@ def health_probe(targets, port, timeout, *, stop_requested=None):
         for _ in range(2):
             check_stop(stop_requested)
             try:
-                status, duration = small_probe(target, port, timeout)
+                status, duration = small_probe(target, port, timeout,
+                    **({"stop_requested": stop_requested} if stop_requested else {}))
             except (OSError, http.client.HTTPException):
                 break
             if status != 204:
@@ -392,8 +412,16 @@ def collect_node(name, path, identity, settings, started):
         for url in settings["client_health"]:
             check_stop(requested)
             if endpoints.get(url) == "success" or (url == settings.get("client_target") and health == "success"):
-                checks[url] = client_health(url, port, min(5, settings["timeout"])
-                                            if url == settings.get("primary") else settings["timeout"])
+                head_started = monotonic()
+                if url == settings.get("primary") and "_primary_attempts" in settings:
+                    settings["_primary_attempts"][identity] = {"elapsed_ms": None}
+                try:
+                    checks[url] = client_health(url, port, min(5, settings["timeout"])
+                                                if url == settings.get("primary") else settings["timeout"],
+                                                **({"stop_requested": requested} if requested else {}))
+                finally:
+                    if url == settings.get("primary") and "_primary_attempts" in settings:
+                        settings["_primary_attempts"][identity]["elapsed_ms"] = (monotonic() - head_started) * 1000
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"],
                                 **({"stop_requested": requested} if requested else {}))
@@ -407,7 +435,9 @@ def controlled_targets(settings):
     for url in settings["health"]:
         check_stop(settings.get("_stop_requested"))
         try:
-            if small_probe(url, None, settings["timeout"])[0] == 204:
+            if small_probe(url, None, settings["timeout"],
+                           **({"stop_requested": settings["_stop_requested"]}
+                              if settings.get("_stop_requested") else {}))[0] == 204:
                 active.append(url)
         except (OSError, http.client.HTTPException):
             pass
@@ -441,8 +471,16 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
     if not eligible:
         return
     timeout = probes["timeout"]
-    sleep(12)
-    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, timeout):
+    if probes.get("_stop_requested"):
+        pause = monotonic() + 12
+        while (remaining := pause - monotonic()) > 0:
+            check_stop(probes["_stop_requested"])
+            sleep(min(0.1, remaining))
+    else:
+        sleep(12)
+    stop = {"stop_requested": probes["_stop_requested"]} if probes.get("_stop_requested") else {}
+    head_timeout = min(5, timeout) if target == probes.get("primary") else timeout
+    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, head_timeout, **stop):
         return
 
     def measure(item):
@@ -450,7 +488,8 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
         identity, (name, path, retry_head, retry_exit) = item
         try:
             with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"], "ipv6": False, "hosts": {}}) as port:
-                head = client_health(target, port, timeout) if retry_head else None
+                check_stop(probes.get("_stop_requested"))
+                head = client_health(target, port, head_timeout, **stop) if retry_head else None
                 check_stop(probes.get("_stop_requested"))
                 exit_check = (exit_probe(probes["exit"], port, timeout,
                                         **({"stop_requested": probes["_stop_requested"]}
@@ -461,7 +500,7 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
 
     with ThreadPoolExecutor(max_workers=probes["concurrency"]) as executor:
         results = list(executor.map(measure, eligible.items()))
-    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, timeout):
+    if controlled_targets(probes) != probes["health"] or not client_health_passes(target, None, head_timeout, **stop):
         return
     for identity, head, result, stamp in results:
         row = endpoints[identity]
@@ -515,6 +554,7 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
     deadline = monotonic() + min(60, seconds)
     timeout = min(6, settings["timeout"])
     reserve = 4 * timeout  # Two ordinary GET and two HEAD controls after the batch.
+    stop = {"stop_requested": settings["_stop_requested"]} if settings.get("_stop_requested") else {}
 
     def controlled(reserved):
         for target, expected, method in [*((url, 204, "GET") for url in settings["health"]),
@@ -524,7 +564,9 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
             if remaining <= 0:
                 return False
             try:
-                with response(target, None, remaining, method=method) as reply:
+                if method == "HEAD" and target == settings.get("primary"):
+                    remaining = min(5, remaining)
+                with response(target, None, remaining, method=method, **stop) as reply:
                     if reply.status != expected:
                         return False
             except (OSError, http.client.HTTPException):
@@ -547,12 +589,13 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
                     return identity, kind, exit_probe(settings["exit"], port, remaining,
                         **({"stop_requested": settings["_stop_requested"]}
                            if settings.get("_stop_requested") else {})), None
-                other = client_health(backup, port, remaining)
+                other = client_health(backup, port, remaining, **stop)
                 check_stop(settings.get("_stop_requested"))
                 if other[0] == "success":
                     remaining = min(timeout, deadline - monotonic() - reserve - 3)
                     if remaining > 0:
-                        return identity, kind, other, client_health(common, port, remaining)
+                        return identity, kind, other, client_health(
+                            common, port, min(5, remaining) if common == settings.get("primary") else remaining, **stop)
                 return identity, kind, other, None
         except (RuntimeError, OSError, http.client.HTTPException):
             return identity, kind, None, None
@@ -588,6 +631,8 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     check_stop(stop_requested)
     if stop_requested is not None:
         settings = {**settings, "_stop_requested": stop_requested}
+    if "primary" in settings:
+        settings = {**settings, "_primary_attempts": {}}
     if health_only:
         settings = {key: value for key, value in settings.items() if key not in {"exit", "speed"}}
     client_target = settings.get("primary", client_target)
@@ -624,7 +669,8 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         client_before = []
         for url in client_targets:
             check_stop(stop_requested)
-            if client_health_passes(url, None, head_budget(url)):
+            if client_health_passes(url, None, head_budget(url),
+                                    **({"stop_requested": stop_requested} if stop_requested else {})):
                 client_before.append(url)
         client_checks = list(client_before)
         if client_target and client_target not in client_checks:
@@ -661,7 +707,8 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     controlled = set(before) & set(after)
     record["health_controls"] = [url for url in settings["health"] if url in controlled]
     client_after = {url for url in client_targets if (url in controlled or url == client_target)
-                    and client_health_passes(url, None, head_budget(url))}
+                    and client_health_passes(url, None, head_budget(url),
+                                             **({"stop_requested": stop_requested} if stop_requested else {}))}
     record["client_health_controls"] = [url for url in client_before if url in client_after]
     if client_target:
         record["client_head_control"] = {
@@ -674,7 +721,10 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         record["primary"] = {
             "url": target, "method": "HEAD", "timeout": head_budget(target),
             "controlled": target in client_before and target in client_after,
-            "path_requests": sum(target in row["client_checks"] for row in endpoints.values()),
+            "path_requests": len(settings["_primary_attempts"]),
+            "returned_path_checks": sum(target in row["client_checks"] for row in endpoints.values()),
+            "unique_paths": len({identity for _, identity in paths.values()}),
+            "path_elapsed_ms": sum(row["elapsed_ms"] or 0 for row in settings["_primary_attempts"].values()),
             "samples": {identity: list(row["client_checks"].get(target, ("unknown", None)))
                         for identity, row in endpoints.items()},
         }
@@ -751,7 +801,9 @@ def sample_speed(paths, reachable, settings, previous):
                                         window_seconds=settings.get("window_seconds"),
                                         minimum_bytes=settings.get("minimum_bytes"),
                                         block_sha256=block_sha256 or source.get("block_sha256"),
-                                        file_size=source.get("file_size"))
+                                        file_size=source.get("file_size"),
+                                        **({"stop_requested": settings["_stop_requested"]}
+                                           if settings.get("_stop_requested") else {}))
         except (RuntimeError, OSError, http.client.HTTPException):
             return Throughput(0, 0.0, False, "transport_failure")
 
@@ -773,8 +825,7 @@ def sample_speed(paths, reachable, settings, previous):
             history = attempts.setdefault(identity, [])
             budget -= 1
             result = measure(identity, source)
-            if not history or not history[-1][1].valid or result.valid:
-                history.append((target, result, epoch_ms()))
+            history.append((target, result, epoch_ms()))
         larger = settings.get("retest_block_sha256")
         if target == 0 and larger:
             size = len(larger) * DOWNLOAD_BLOCK
@@ -789,12 +840,12 @@ def sample_speed(paths, reachable, settings, previous):
                     attempts[identity].append((target, expanded, epoch_ms()))
 
     for identity, history in attempts.items():
-        target, result, observed = history[-1]
+        target, result, observed = next((item for item in history if item[1].valid), history[-1])
         before = previous.get(identity, {})
         prior_target = before.get("target", 0)
         # A fallback failure must not erase a still-fresh successful sample from
         # the target that also had a transient response failure this round.
-        if not result.valid and result.reason in TRANSIENT_SPEED:
+        if not result.valid:
             prior_failure = next((attempt for attempt in reversed(history)
                                   if attempt[0] == prior_target and attempt[1].reason in TRANSIENT_SPEED), None)
             if prior_failure and before.get("valid_rate"):

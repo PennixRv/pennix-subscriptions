@@ -142,6 +142,34 @@ class StabilityTest(unittest.TestCase):
                 self.assertEqual(current["pokemon"], count == 3)
                 self.assertEqual(current["input"] == initial["input"], count != 3)
 
+    def test_optional_field_outage_requires_matching_prior_integration(self):
+        for integrated in (False, True):
+            with self.subTest(integrated=integrated):
+                self.collect.reset_mock()
+                model = [{"id": str(index), "source": name, "prefix": prefix, "required": False}
+                         for index, (name, prefix) in enumerate(zip(publisher.SOURCES, ("D", "L")))]
+                with (
+                    patch.object(publisher, "SOURCE_MODEL", model),
+                    patch.object(publisher, "required_source", return_value=False),
+                    patch.object(publisher, "source_integrated", return_value=integrated),
+                    patch.object(publisher, "prepare_inventory", side_effect=[
+                        publisher.SourceFieldsUnavailable("extra"),
+                        ((self.nodes, {}, (), {}), {}, publisher.native_inventory(self.members)),
+                    ]) as inventory,
+                    patch.object(publisher, "guarded_inputs", return_value=(
+                        self.members, ("task",), self.sources, [], "same-invocation-revision")) as inputs,
+                ):
+                    error = publisher.StabilityPending if integrated else publisher.SourceFieldsUnavailable
+                    with self.assertRaises(error):
+                        publisher.build_preview(self.args)
+                    self.assertEqual(inventory.call_count, 2 if integrated else 1)
+                    if integrated:
+                        self.assertEqual(inputs.call_args.kwargs["excluded_sources"], {"extra"})
+                if integrated:
+                    self.collect.assert_called_once()
+                else:
+                    self.collect.assert_not_called()
+
     def test_native_latency_policy_change_invalidates_prepared_candidate_not_probe_history(self):
         with patch.object(publisher, "POKEMON", {"source": "optional"}):
             current = publisher.stability_binding(self.paths, self.sources, self.args.probes)
@@ -365,6 +393,14 @@ class StabilityTest(unittest.TestCase):
                              dict.fromkeys(self.paths.values(), "pass"))
             self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
             self.assertEqual(file.read_bytes(), saved)
+            with (patch.object(stability_shadow, "record_slot",
+                               side_effect=ValueError("incomparable_round_group")),
+                  patch.object(stability_shadow, "record_performance") as performance,
+                  self.assertLogs(publisher.LOGGER, "WARNING") as warning):
+                self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
+            self.assertIn("incomparable_round_group", " ".join(warning.output))
+            self.assertEqual(file.read_bytes(), saved)
+            performance.assert_not_called()
             file.write_text('{"version":2,"slots":[]}')
             with self.assertLogs(publisher.LOGGER, "WARNING") as warning:
                 self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)

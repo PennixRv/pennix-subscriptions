@@ -5,7 +5,7 @@ import socket
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -51,6 +51,77 @@ class Download(io.BytesIO):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_stop_after_dns_or_connect_does_not_start_http(self):
+        from threading import Event
+        from unittest.mock import Mock
+        from node_probe import ObservationCancelled
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+        for boundary in ("dns", "connect"):
+            stopped = Event()
+            transport = Mock()
+            def resolve(*args):
+                if boundary == "dns":
+                    stopped.set()
+                return [address]
+            if boundary == "connect":
+                transport.connect.side_effect = lambda *args: stopped.set()
+            with (self.subTest(boundary=boundary), ExitStack() as stack,
+                  patch.object(source_fetch, "resolve", side_effect=resolve),
+                  patch.object(source_fetch.socket, "socket", return_value=transport)):
+                connection = source_fetch.bound_connection(
+                    SimpleNamespace(), stack, monotonic() + 5,
+                    stop_requested=stopped.is_set, cancelled=ObservationCancelled)
+                with self.assertRaises(ObservationCancelled):
+                    connection._create_connection(("fixture.test", 443), 5, None)
+                if boundary == "dns":
+                    transport.connect.assert_not_called()
+                else:
+                    transport.close.assert_called_once()
+
+    def test_elapsed_deadline_rejects_late_success_even_before_timer_callback(self):
+        timer = SimpleNamespace(start=lambda: None, cancel=lambda: None, join=lambda: None)
+        with patch.object(source_fetch, "Timer", return_value=timer), \
+                patch.object(source_fetch, "monotonic", side_effect=[1, 4]):
+            with self.assertRaises(TimeoutError):
+                with source_fetch.interrupt_at(SimpleNamespace(), 3, TimeoutError):
+                    pass
+
+    def test_stop_after_first_dns_result_does_not_start_second_query(self):
+        import node_probe
+        stopped = False
+
+        def resolve(*args):
+            nonlocal stopped
+            stopped = True
+            return False
+
+        with patch.object(node_probe, "address_available", side_effect=resolve) as query:
+            with self.assertRaises(node_probe.ObservationCancelled):
+                domain_entry("fixture.test", stop_requested=lambda: stopped)
+        query.assert_called_once()
+
+    def test_main_success_wins_over_backup_and_backup_error_does_not_erase_main_history(self):
+        paths = {"A": ([NODE], "a")}
+        settings = {"url": "https://main.test", "count": 1, "size": 1024, "budget": 3072,
+                    "timeout": 5, "sha256": "a" * 64, "minimum_seconds": 1,
+                    "backups": [{"url": "https://backup.test", "sha256": "b" * 64}]}
+        good = Throughput(1024, 2, True)
+        with (patch("node_probe.core_tunnel", return_value=nullcontext(100)),
+              patch("node_probe.measure_download", side_effect=[good, good]),
+              patch("node_probe.epoch_ms", return_value=2 * HOUR)):
+            state = {}
+            sample_speed(paths, {"a"}, settings, state)
+            self.assertEqual(state["a"]["target"], 0)
+        for reason in ("wrong_payload", "transport_failure", "measurement_bytes_too_small"):
+            state = {"a": {"target": 0, "valid_at": HOUR, "valid_rate": 512, "band": 9}}
+            with (patch("node_probe.core_tunnel", return_value=nullcontext(100)),
+                  patch("node_probe.measure_download", side_effect=[
+                      Throughput(0, 0, False, "response_timeout"), Throughput(0, 0, False, reason)]),
+                  patch("node_probe.epoch_ms", return_value=2 * HOUR)):
+                sample_speed(paths, {"a"}, settings, state)
+            self.assertEqual((state["a"]["target"], state["a"]["valid_at"]), (0, HOUR))
+            self.assertIsNotNone(speed_evidence(state["a"], 2 * HOUR))
+
     def test_stop_after_first_reflector_does_not_start_the_second(self):
         from threading import Event
         from node_probe import ObservationCancelled
@@ -476,7 +547,7 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual([c.kwargs["window_seconds"] for c in measure.call_args_list], [2] * 4)
         self.assertEqual(state["a"]["lower_rate"], size)
         self.assertFalse(state["a"]["valid"])
-        self.assertEqual(state["b"]["target"], 1)
+        self.assertEqual(state["b"]["target"], 0)
 
     def test_one_speed_spike_does_not_raise_existing_band(self):
         paths = {"A": ([NODE], "a")}
