@@ -22,12 +22,18 @@ python3 smoke_compose.py
 
 ### 地域模式
 
-新部署可显式选择 `version: 3`、`policy_mode: "regional"`。接续旧部署时，先按原配置和原镜像结清事务，保留编号、撤出记录及分享身份。用以下片段替换来源声明，移除 `roles`、`pokemon` 和 `native_unlock_job`。启用三端 `guard_downloads` 和 `guarded` 调度，保留原有 `probes.health`、`exit`、`primary`，增加 `probes.chatgpt`：`primary` 和 `common` 与主探测地址相同，`backup` 为独立 HTTPS 地址。
+新部署可显式选择 `version: 3`、`policy_mode: "regional"`。接续旧部署时，先按原配置和原镜像结清事务，保留编号、撤出记录及分享身份。用以下片段替换来源声明，移除 `roles`、`pokemon` 和 `native_unlock_job`。启用三端 `guard_downloads` 和 `guarded` 调度。单点模式移除 `probes.health`、`probes.chatgpt` 和 `probes.exit.trace`，保留 `timeout`、`concurrency` 及原有下载设置。旧双站配置仍按原语义运行，不混用两种证据。
 
 ```json
 {
   "version": 3,
   "policy_mode": "regional",
+  "probes": {
+    "primary": "https://connect.rom.miui.com/generate_204",
+    "exit": {"json": "https://ipwho.is/"},
+    "timeout": 6,
+    "concurrency": 6
+  },
   "sources": [
     {"id": "first", "name": "First", "source": "native-one", "job": "Ordinary census",
      "enabled": true, "required": true, "purposes": ["ordinary"]},
@@ -39,7 +45,9 @@ python3 smoke_compose.py
 
 `id` 是稳定身份，`name` 是显示名。至少启用一个普通来源，普通组以配置顺序回退。所有启用来源默认参加 ChatGPT；普通来源可声明 `chatgpt: false` 排除。专用来源必须配置相对倍率上限，只进入 ChatGPT，不参与普通组、手选、下载或拨号前置。按原名逐项解析倍率，无标记按 1×，冲突、未知和越界不入池。上限内不按倍率排序。先通过 SublinkPro 设置和核对任务与分享：正式分享只绑定启用的普通来源，受限 inventory 绑定全部启用来源。每个任务须覆盖其完整机场集合，各任务同一六小时周期内完成且不重叠。首次接入须完整核验；已接入的可选来源缺席时不借用旧资格。替换来源要有新原生提交。
 
-同窗 OpenAI `available`、单跳原生绑定、IPv4、三轮健康、两路 GET、独立双站同国及主点 HEAD 是准入条件。普通路径允许同国异 IP，专用路径还须落地 IP 一致。新加坡原生延迟严格低于 500 ms，美国严格低于 1500 ms，均须为正数。`ChatGPT` 先选 `ChatGPT SG`，再选 `ChatGPT US`；各层使用客户端 `url-test`，不读取旧排名。主点对照失败时仅裁剪已确认成员，不延长旧期限。节点运行名附加与完整拨号链绑定的编号，避免原编号复用后仍命中旧对象。
+单点模式每条路径每轮以一次小米 HEAD 同时判断健康和延迟，须在 5 秒内返回 204。无备用站或直连对照。三轮间隔至少 5 分钟，最后一轮对符合条件的超时或限流路径按原预算补测一次，保留首次结果。切换配置重新取三轮。小米不可用时无法区分站点与链路故障，普通根无合格路径则拒发，旧供件不续期。
+
+ChatGPT 另须同窗 OpenAI `available`、单跳原生绑定、IPv4 和 JSON 出口国家与原生地区一致。普通路径允许同国异 IP，专用路径还须落地 IP 一致。新加坡原生延迟严格低于 500 ms，美国严格低于 1500 ms，均须为正数。`ChatGPT` 先选 `ChatGPT SG`，再选 `ChatGPT US`；各层使用客户端 `url-test`，不读取旧排名。节点运行名附加与完整拨号链绑定的编号，避免原编号复用后仍命中旧对象。
 
 同一物理路径的别名须各自通过原生检查，且用途、地域和计费一致。排除可选来源后，若其原生节点与保留节点共用服务器和端口，且缺少原始字段证明两条路径独立，本轮停止发布。定时发布保留原普查起点和排除集合，写入前及确认时按同一输入重建候选。只有必需来源全部通过且无降级时，才将本时段记为 `verified_sources`。
 
@@ -73,7 +81,7 @@ python3 smoke_compose.py
 
 迁移前暂停写者，冻结原配置及原生绑定，由对应格式的写者结清旧事务；未知结果先核原生状态，已确认含 `--refresh` 只补读收尾。结清后再修改配置和原生绑定，重建预览。模型变化丢弃旧正证适用性，不删除旧回执、撤出表或恢复状态；替换供应商应使用新 `id`。显示名变化不改变身份，实际来源或角色变化会重建资格与性能口径。已有物理路径撤出及版本下界不依赖 dedicated 角色，移除该角色也不能解除撤出。不能证明旧写者可读新状态及继续发布时，不回退旧二进制。
 
-### ChatGPT 专组测速
+### 旧配置的 ChatGPT 专组测速
 
 既有三源受保护部署可在私有配置的 `probes.chatgpt` 中设置 `primary`、`backup`、`common`。三个值均为 HTTPS 地址；`primary` 和 `common` 使用同一地址，`backup` 使用与独立传输对照及主点不同的服务。新增 `probes.primary` 后，全部自动组使用该主测速地址，并要求它与 ChatGPT 的 `common` 一致；未设置此字段的旧部署保持原有范围。发布器依严格 `HEAD 204` 判断，在原预算内用 `backup` 为同一路径补证。备点成功不能代替共同地址、当期 OpenAI 资格或地区证据。共同地址失去对照时，旧成员仅能在原期限和原地址内裁剪续供，组内保序、来源组仍服从下述优先层级；无可靠旧确认时专组拒绝，不影响普通订阅。
 
@@ -136,6 +144,8 @@ CHATGPT_PROMOTION_SLOTS=3
 提交重读真实来源、观察、历史与上一确认，独立重建资格、倍率和三端候选；候选自带的排序输入不能代替重建结果。历史损坏阻止新候选，不清空历史或改写已确认供件。调度进程收到停止信号后取消未完成观察，回收在途探测，不记录半轮正证；已进入原生事务时先结清或留下可恢复的 pending，不在事务中另启写者。命令行不传停止回调的既有调用保持不变。
 
 ## 受保护候选与发布
+
+下文的来源专组、双站对照、备用检查和跨周期排序仅适用于旧配置。地域模式按上文的来源清单和地域资格发布，不调用 `legacy_policy.py` 的角色准入、补测或排序。单点模式每轮只用 `probes.primary` 的 HEAD 结果，出口只查 `probes.exit.json`。迁移前先结清旧事务，变更配置后重新取得三轮证据。
 
 - `guarded-preview` 对应 Compose 固定的 SublinkPro `v1.3.3`。同一只读快照核对配置来源的提交数量、任务终态与完成时间、实际节点、受限清单及原生检测时间。`last_run_time` 也用于调度，启动时可能清空，任务失败时也可能前进，不能作为成功回执。源失败或不完整时，只有七小时内已确认、输入指纹不变的证据才可降级复用，不延长源证据期限；这种轮次不记为自动完整成功。完整提交中真实撤回的节点正常移除。
 - 需要接入 Pokemon 时，在三端受保护部署的私有配置中加 `pokemon: {"source": "pokemon", "job": "Pokemon 节点普查"}`。仅受限 inventory 增加该来源；三条正式分享及原必需普查的机场绑定不变。Pokemon 普查单独选择该来源，模式 `tcp`，包含握手、出口和 OpenAI 解锁。首次发布要求完整来源和普查回执，但没有合格成员配额；后续 Pokemon 未及时取得证据时可只发布两路原来源，不沿用旧的 Pokemon 资格。三个来源都在受保护输出中使用全名，原两路编号不变。Pokemon 不参与真实下载测速。

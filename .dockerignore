@@ -8,6 +8,7 @@
 !source_fetch.py
 !state.py
 !stability_shadow.py
+!legacy_policy.py
 !validation.py
 !home-managed.js
 !guarded-profile.js
