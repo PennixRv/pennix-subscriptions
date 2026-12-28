@@ -596,6 +596,7 @@ class ProbeTest(unittest.TestCase):
                 return nullcontext(reply)
             prior = epoch_ms() - 1000
             with (patch("node_probe.core_tunnel", return_value=nullcontext(8111)),
+                  patch("node_probe.epoch_ms", return_value=prior + 1000),
                   patch("node_probe.response", side_effect=request)):
                 row = collect_round([NODE], settings, {"ipv4_verified": {identity: prior}},
                                     chatgpt_retry=({"SG": [identity]}, 2**53))
@@ -608,6 +609,9 @@ class ProbeTest(unittest.TestCase):
                 self.assertEqual(row["records"][-1]["exit_checks"], {"json": "SG"})
             if status == "retry_exit":
                 expected.append((geo, 8111, "GET"))
+                self.assertEqual(row["health_endpoints"][identity]["first_exit"]["exit_checks"],
+                                 {"json": "http_429"})
+                self.assertEqual(len(row["records"]), 2)
             if status == "transport":
                 self.assertTrue(row["outage"])
                 self.assertEqual(row["ipv4_verified"][identity], prior)

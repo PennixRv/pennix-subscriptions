@@ -654,10 +654,12 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
         elif first is not None:
             original = exits[identity]
             observed_at = epoch_ms()
-            if observed_at > original.observed_at:
+            if observed_at >= original.observed_at:
                 row["first_exit"] = asdict(original)
-                observations.append(Observation(identity, "exit", original.round_started, observed_at,
-                                                first.result, first.country, first.ip, first.checks))
+                # Keep only one effective observation per path even within the same millisecond.
+                observations[observations.index(original)] = Observation(
+                    identity, "exit", original.round_started, observed_at,
+                    first.result, first.country, first.ip, first.checks)
 
 
 def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None,
