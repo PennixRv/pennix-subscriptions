@@ -1562,6 +1562,19 @@ process.stdout.write(s.subMod(input, "clash"));
                     publisher.managed_proxies([missing], {"fixture": committed}, {"fixture": original}, {})
                 self.assertIs(type(caught.exception), error)
 
+    def test_exclusion_cannot_hide_an_unverified_shared_endpoint(self):
+        nodes = [{"name": name, "server": "192.0.2.1", "port": 443} for name in ("ordinary", "optional")]
+        members = {name: {"source": name, "id": i, "link": "fixture", "content_hash": "fresh"}
+                   for i, name in enumerate(("ordinary", "optional"))}
+        with (TemporaryDirectory() as temporary, patch.multiple(publisher, REGIONAL=True, POKEMON=None),
+              patch.object(publisher, "read_subscription", return_value={"url": "/fixture"}),
+              patch.object(publisher, "template_path", return_value=Path(temporary, "raw.yaml")),
+              patch.object(publisher, "snapshot", return_value=members),
+              patch.object(publisher, "request", return_value=yaml.safe_dump({"proxies": nodes}))):
+            Path(temporary, "raw.yaml").touch()
+            with self.assertRaisesRegex(publisher.NativeUnlockPending, "shares an endpoint"):
+                publisher.prepare_inventory((), excluded_sources={"optional"})
+
     def test_optional_field_mismatch_does_not_poison_same_native_generation(self):
         source = "pokemon"
         original = {"name": "fixture", "type": "trojan", "server": "192.0.2.10",

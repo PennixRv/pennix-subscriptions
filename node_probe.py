@@ -543,11 +543,12 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
                 continue
             head = endpoints[identity]["client_checks"].get(common, ("unknown", None))[0]
             if regional:
-                if (head == "timeout" and exit_evidence.result == "success"
+                if (head in {"timeout", "http_429"} and exit_evidence.result == "success"
                         and checks == {"trace": country, "json": country}):
                     eligible.append((identity, "head"))
                 elif (head == "success" and exit_evidence.result == "unknown"
-                      and "http_429" in checks.values() and set(checks.values()) <= {country, "http_429"}):
+                      and set(checks.values()) & {"http_429", "timeout"}
+                      and set(checks.values()) <= {country, "http_429", "timeout"}):
                     eligible.append((identity, "exit"))
                 seen.add(identity)
                 continue

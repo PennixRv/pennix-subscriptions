@@ -105,6 +105,12 @@ class SourceModelTest(unittest.TestCase):
         rates = p.pokemon_rates(aliases)
         self.assertIsNone(rates[aliases["[5.01x]"]])
         self.assertIsNone(p.pokemon_rates({"plain": aliases["[5x]"], "[5x]": aliases["[5x]"]})[aliases["[5x]"]])
+        self.assertEqual(p.pokemon_rates({"plain": aliases["[5x]"]})[aliases["[5x]"]], (Decimal(1), False))
+        paths = explicit_paths(nodes)
+        eligible, _ = p.regional_routes(paths, native, rates, set())
+        self.assertNotIn(paths[aliases["[5.01x]"]][1], eligible)
+        self.assertIn(paths[aliases["[5x]"]][1], eligible)
+        self.assertIn(paths[aliases["[1x]"]][1], eligible)
         def render(**options):
             return p.guarded_pair(bundle, nodes, state, "home.test", "https://geo.test", stamp,
                                   primary_health_url=args.probes["primary"], rates=rates, **options)
@@ -125,6 +131,17 @@ class SourceModelTest(unittest.TestCase):
         for raw, wire in render(retain_chatgpt={}).values():
             groups = {g["name"]: g for g in p.guarded_at(raw, wire, stamp)["proxy-groups"]}
             self.assertEqual(groups["ChatGPT"]["proxies"], ["REJECT"])
+        first = aliases["plain"]
+        extra = aliases | {"second-alias": first}
+        for summary, expected in (("{}", False), (members["plain"]["unlock_summary"], True)):
+            result = p.native_ai_observations(nodes, extra, members | {
+                "second-alias": members["plain"] | {"delay_time": 100, "unlock_summary": summary}},
+                now, batch=dict.fromkeys(p.SOURCES, receipt), exits=exits)
+            self.assertEqual(any(row.native_name == first for row in result), expected)
+        path = explicit_paths(nodes)[first][1]
+        endpoints[path]["client_checks"][args.probes["primary"]] = ("http_403", 0.1)
+        for _, wire in render(retain_chatgpt={"ChatGPT SG": {path: stamp + HOUR}}).values():
+            self.assertNotIn("First|SG|1", wire[3]["ChatGPT SG"])
         nodes[4].update({k: v for k, v in nodes[0].items() if k != "name"})
         state["records"] = list(map(asdict, records + p.native_ai_observations(
             nodes, aliases, members, now, batch=dict.fromkeys(p.SOURCES, receipt), exits=exits)))
