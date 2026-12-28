@@ -87,7 +87,7 @@ class ProfileTest(unittest.TestCase):
         ranking = {}
         guarded_pair(rule_bundle(), nodes, observed | {"ranking_observations": observed}, "home.test",
                      "https://geo.home.test", now, full_names=True, priority={}, ranking=ranking,
-                     ranking_context=context, rates=publisher.pokemon_rates(
+                     ranking_context=context, rates=publisher.multiplier_rates(
                          {"first [1x]": nodes[0]["name"], "second [1.0x]": nodes[1]["name"]}))
         self.assertEqual(ranking["members"][publisher.CHATGPT_SG], [b, a])
 
@@ -108,7 +108,7 @@ class ProfileTest(unittest.TestCase):
         state["records"].append(asdict(Observation(ids[NODE["name"]], "exit", now, now, "success", "US", "8.8.8.8")))
         sg = publisher.CHATGPT_SG
         order_key = publisher.POKEMON_ORDER_KEY
-        rates = publisher.pokemon_rates({"p1 [3x]": "Pokemon|SG|1", "p1 [3.0×]": "Pokemon|SG|1",
+        rates = publisher.multiplier_rates({"p1 [3x]": "Pokemon|SG|1", "p1 [3.0×]": "Pokemon|SG|1",
                                           "p2": "Pokemon|SG|2", "p3 [8x]": "Pokemon|SG|3"})
         state["client_health_controls"] = [publisher.CLIENT_HEALTH_URL]
         state["health_endpoints"] = {ids[NODE["name"]]: {"states": {"a": "success", "b": "success"},
@@ -208,7 +208,7 @@ class ProfileTest(unittest.TestCase):
                                      for provider in ("openai", "gemini")]}
             row = base | dict(delay_time=delay, latency_check_at=stamp, unlock_summary=json.dumps(payload))
             verified = publisher.native_ai_observations([OTHER], {"l": OTHER["name"]}, {"l": row}, now,
-                batch=receipt, exits={identity: "2001:4860:4860::8888"}, liangxin_full_census=True)
+                batch=receipt, exits={identity: "2001:4860:4860::8888"}, legacy_census=(True, True))
             self.assertEqual([(item.metric, item.result) for item in verified],
                              [("openai", result) for result in expected])
 
@@ -405,7 +405,7 @@ class ProfileTest(unittest.TestCase):
         render(liangxin_first, [priority_pools[0], dasho])
 
     def test_pokemon_rates_distinguish_unmarked_and_ambiguous(self):
-        rates = publisher.pokemon_rates({"unmarked": "Pokemon|SG|1",
+        rates = publisher.multiplier_rates({"unmarked": "Pokemon|SG|1",
                                           "[3x] and [8x]": "Pokemon|SG|2",
                                           "【0x】": "Pokemon|SG|3",
                                           "[3x": "Pokemon|SG|4",

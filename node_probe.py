@@ -18,6 +18,7 @@ from statistics import median
 from time import monotonic, sleep, time_ns
 from urllib.parse import urlsplit
 
+import legacy_policy
 from qualification import HOUR, Observation
 from source_fetch import bound_connection, core_tunnel, interrupt_at, resolve
 
@@ -222,9 +223,11 @@ class ExitProbe:
 
 
 def exit_probe(targets, port, timeout, *, stop_requested=None):
-    """Observe both endpoints; country agreement does not imply IP agreement."""
+    """Use the configured reflectors; country agreement does not imply IP agreement."""
     opinions, checks = [], {}
     for format, keys in (("trace", ("ip", "loc")), ("json", ("ip", "country_code"))):
+        if format not in targets:
+            continue
         check_stop(stop_requested)
         try:
             with response(targets[format], port, timeout,
@@ -262,8 +265,11 @@ def exit_probe(targets, port, timeout, *, stop_requested=None):
             checks[format] = "invalid_response"
         except (OSError, http.client.HTTPException):
             checks[format] = "transport_error"
-    if len(opinions) < 2:
+    if len(opinions) < len(targets):
         return ExitProbe("unknown", opinions[0][1] if opinions else None, None, checks)
+    if len(opinions) == 1:
+        ip, country = opinions[0]
+        return ExitProbe("success", country, ip, checks)
     first, second = opinions
     if first[1] != second[1]:
         return ExitProbe("failed", None, None, checks)
@@ -404,14 +410,18 @@ def collect_node(name, path, identity, settings, started):
     check_stop(requested)
     with core_tunnel({"proxies": path, "rules": [f"MATCH,{name}"],
                       "ipv6": False, "hosts": {}}) as port:
-        health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"],
-                                                 **({"stop_requested": requested} if requested else {}))
-        observations = [Observation(identity, "health", started, epoch_ms(), health)]
+        if "health" in settings:
+            health, latency, endpoints = health_probe(settings["health"], port, settings["timeout"],
+                                                     **({"stop_requested": requested} if requested else {}))
+        else:
+            health, latency, endpoints = "unknown", None, {}
+        observed = epoch_ms()
         # Ordinary GET evidence cannot establish that stock clients' HEAD probes pass.
         checks = {}
         for url in settings["client_health"]:
             check_stop(requested)
-            if endpoints.get(url) == "success" or (url == settings.get("client_target") and health == "success"):
+            if "health" not in settings or endpoints.get(url) == "success" or (
+                    url == settings.get("client_target") and health == "success"):
                 head_started = monotonic()
                 if url == settings.get("primary") and "_primary_attempts" in settings:
                     settings["_primary_attempts"][identity] = {"elapsed_ms": None}
@@ -422,6 +432,16 @@ def collect_node(name, path, identity, settings, started):
                 finally:
                     if url == settings.get("primary") and "_primary_attempts" in settings:
                         settings["_primary_attempts"][identity]["elapsed_ms"] = (monotonic() - head_started) * 1000
+        if "health" not in settings:
+            target = settings["primary"]
+            status, elapsed = checks[target]
+            if status == "success":
+                health, latency = "success", (target, elapsed)
+            elif status == "transport_error":
+                health = "failed"
+            endpoints[target] = health
+            observed = epoch_ms()
+        observations = [Observation(identity, "health", started, observed, health)]
         if health == "success" and "exit" in settings:
             result = exit_probe(settings["exit"], port, settings["timeout"],
                                 **({"stop_requested": requested} if requested else {}))
@@ -444,30 +464,9 @@ def controlled_targets(settings):
     return active
 
 
-def retry_client_checks(paths, probes, started, endpoints, observations, target, dasho, liangxin=()):
+def retry_client_checks(paths, probes, started, endpoints, observations, target, primary, secondary=()):
     exits = {item.identity: item for item in observations if item.metric == "exit"}
-    eligible = {}
-    for name, (path, identity) in paths.items():
-        row, exit_check = endpoints.get(identity), exits.get(identity)
-        if identity in eligible or (identity not in dasho and identity not in liangxin) or not row or not exit_check:
-            continue
-        head = row["client_checks"].get(target, (None, None))[0]
-        if identity in liangxin:
-            checks = exit_check.exit_checks or {}
-            exit_confirmed = (exit_check.result == "success" and exit_check.exit_country == "SG"
-                              and checks == {"trace": "SG", "json": "SG"})
-            limited = (exit_check.result == "unknown" and set(checks.values()) <= {"SG", "http_429"}
-                       and "http_429" in checks.values())
-            if (head == "timeout" and exit_confirmed) or (head in {"success", "timeout"} and limited):
-                eligible[identity] = name, path, head == "timeout", limited
-            continue
-        if (identity not in dasho or set(row["states"].values()) != {"success"}
-                or exit_check.result == "failed" or exit_check.exit_country not in {None, "US"}):
-            continue
-        if head not in {"timeout", "success"}:
-            continue
-        if head == "timeout" or exit_check.result == "unknown":
-            eligible[identity] = name, path, head == "timeout", exit_check.result == "unknown"
+    eligible = legacy_policy.client_retries(paths, endpoints, exits, target, primary, secondary)
     if not eligible:
         return
     timeout = probes["timeout"]
@@ -517,9 +516,9 @@ def retry_client_checks(paths, probes, started, endpoints, observations, target,
 
 
 def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds):
-    """Spend at most 24 additional HTTP attempts, including both control sets."""
-    policy = settings["chatgpt"]
-    common, backup = policy["common"], policy["backup"]
+    """Retry at most eight paths, within the original HTTP and time budgets."""
+    policy = settings.get("chatgpt")
+    common, backup = (policy["common"], policy["backup"]) if policy else (settings["primary"], None)
     health = {item.identity for item in observations if item.metric == "health" and item.result == "success"}
     exits = {item.identity: item for item in observations if item.metric == "exit"}
     by_identity = {identity: (name, path) for name, (path, identity) in paths.items()}
@@ -531,43 +530,47 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
             if not queue:
                 continue
             identity = queue.popleft()
-            if identity in seen or identity not in health or identity not in by_identity or identity not in exits:
+            if identity in seen or identity not in by_identity or identity not in endpoints:
+                continue
+            head = endpoints[identity]["client_checks"].get(common, ("unknown", None))[0]
+            if not policy:
+                if head in {"timeout", "http_429"}:
+                    eligible.append((identity, "head"))
+                seen.add(identity)
+                continue
+            if identity not in health or identity not in exits:
                 continue
             exit_evidence = exits[identity]
             checks = exit_evidence.exit_checks or {}
-            regional = source in {"SG", "US"}
-            country = source if regional else "US" if source == "D" else "SG"
-            if exit_evidence.result == "failed" or exit_evidence.exit_country not in (None, country):
-                continue
-            if (regional or source == "D") and set(endpoints[identity]["states"].values()) != {"success"}:
-                continue
-            head = endpoints[identity]["client_checks"].get(common, ("unknown", None))[0]
-            if regional:
-                if (head in {"timeout", "http_429"} and exit_evidence.result == "success"
-                        and checks == {"trace": country, "json": country}):
-                    eligible.append((identity, "head"))
-                elif (head == "success" and exit_evidence.result == "unknown"
-                      and set(checks.values()) & {"http_429", "timeout"}
-                      and set(checks.values()) <= {country, "http_429", "timeout"}):
-                    eligible.append((identity, "exit"))
+            if source not in {"SG", "US"}:
+                kind = legacy_policy.supplement_kind(source, head, endpoints[identity]["states"], exit_evidence)
+                if kind:
+                    eligible.append((identity, kind))
                 seen.add(identity)
                 continue
-            if (exit_evidence.result == "success" and head != "success"
-                    and (source != "L" or checks == {"trace": "SG", "json": "SG"})):
+            country = source
+            if exit_evidence.result == "failed" or exit_evidence.exit_country not in (None, country):
+                continue
+            if set(endpoints[identity]["states"].values()) != {"success"}:
+                continue
+            if (head in {"timeout", "http_429"} and exit_evidence.result == "success"
+                    and checks == {"trace": country, "json": country}):
                 eligible.append((identity, "head"))
             elif (head == "success" and exit_evidence.result == "unknown"
-                  and (source != "L" or ("http_429" in checks.values()
-                                         and set(checks.values()) <= {"SG", "http_429"}))):
+                  and set(checks.values()) & {"http_429", "timeout"}
+                  and set(checks.values()) <= {country, "http_429", "timeout"}):
                 eligible.append((identity, "exit"))
             seen.add(identity)
     if not eligible or seconds <= 0:
         return
     deadline = monotonic() + min(60, seconds)
     timeout = min(6, settings["timeout"])
-    reserve = 4 * timeout  # Two ordinary GET and two HEAD controls after the batch.
+    reserve = 4 * timeout if policy else 0
     stop = {"stop_requested": settings["_stop_requested"]} if settings.get("_stop_requested") else {}
 
     def controlled(reserved):
+        if not policy:
+            return True
         for target, expected, method in [*((url, 204, "GET") for url in settings["health"]),
                                          (common, 204, "HEAD"), (backup, 204, "HEAD")]:
             check_stop(settings.get("_stop_requested"))
@@ -600,6 +603,14 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
                     return identity, kind, exit_probe(settings["exit"], port, remaining,
                         **({"stop_requested": settings["_stop_requested"]}
                            if settings.get("_stop_requested") else {})), None
+                if not policy:
+                    head = client_health(common, port, min(5, remaining), **stop)
+                    if head[0] != "success":
+                        return identity, kind, None, head
+                    remaining = min(timeout, deadline - monotonic() - 3)
+                    if remaining <= 0:
+                        return identity, kind, None, None
+                    return identity, kind, exit_probe(settings["exit"], port, remaining, **stop), head
                 other = client_health(backup, port, remaining, **stop)
                 check_stop(settings.get("_stop_requested"))
                 if other[0] == "success":
@@ -621,8 +632,18 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
     for identity, kind, first, second in measured:
         row = endpoints[identity]
         if kind == "head":
-            row["chatgpt_backup"] = first
+            if policy:
+                row["chatgpt_backup"] = first
             if second is not None and second[0] == "success":
+                if not policy:
+                    index = next(i for i, item in enumerate(observations)
+                                 if item.identity == identity and item.metric == "health")
+                    start = observations[index].round_started
+                    stamp = epoch_ms()
+                    observations[index] = Observation(identity, "health", start, stamp, "success")
+                    observations.append(Observation(identity, "exit", start, stamp, first.result,
+                                                    first.country, first.ip, first.checks))
+                    row["states"][common] = "success"
                 row["client_checks"][common] = second
                 row["client_ready"].append(common)
                 row["client_retested"] = True
@@ -636,9 +657,9 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
 
 
 def collect_round(proxies, settings, prior, *, health_only=False, throughput_names=None,
-                  dasho_retry=None, liangxin_retry=(), client_target=None, chatgpt_retry=None,
+                  legacy_retry=None, client_target=None, chatgpt_retry=None,
                   stop_requested=None):
-    """Keep positive observations; declare negatives only with full controls."""
+    """Keep positive observations; single-target rounds have no independent controls."""
     check_stop(stop_requested)
     if stop_requested is not None:
         settings = {**settings, "_stop_requested": stop_requested}
@@ -672,13 +693,14 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     first = []
     latencies = {}
     endpoints = {}
-    before = controlled_targets(settings)
-    if before:
+    single = "health" not in settings
+    before = [] if single else controlled_targets(settings)
+    if before or single:
         client_targets = list(before)
         if client_target and client_target not in client_targets:
             client_targets.append(client_target)
         client_before = []
-        for url in client_targets:
+        for url in (() if single else client_targets):
             check_stop(stop_requested)
             if client_health_passes(url, None, head_budget(url),
                                     **({"stop_requested": stop_requested} if stop_requested else {})):
@@ -686,8 +708,9 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         client_checks = list(client_before)
         if client_target and client_target not in client_checks:
             client_checks.append(client_target)
-        active_settings = {**settings, "health": before, "client_health": client_checks,
-                           "client_target": client_target}
+        active_settings = {**settings, "client_health": client_checks, "client_target": client_target}
+        if not single:
+            active_settings["health"] = before
 
         def one(item):
             check_stop(stop_requested)
@@ -712,16 +735,17 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         ended = epoch_ms()
     if not first:
         return record
-    after = controlled_targets(settings)
+    after = [] if single else controlled_targets(settings)
     check_stop(stop_requested)
-    complete = before == after == settings["health"]
+    controls = settings.get("health", [])
+    complete = before == after == controls
     controlled = set(before) & set(after)
-    record["health_controls"] = [url for url in settings["health"] if url in controlled]
-    client_after = {url for url in client_targets if (url in controlled or url == client_target)
+    record["health_controls"] = [url for url in controls if url in controlled]
+    client_after = {url for url in (() if single else client_targets) if (url in controlled or url == client_target)
                     and client_health_passes(url, None, head_budget(url),
                                              **({"stop_requested": stop_requested} if stop_requested else {}))}
     record["client_health_controls"] = [url for url in client_before if url in client_after]
-    if client_target:
+    if client_target and not single:
         record["client_head_control"] = {
             "before": client_target in client_before,
             "after": client_target in client_after,
@@ -731,7 +755,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         target = settings["primary"]
         record["primary"] = {
             "url": target, "method": "HEAD", "timeout": head_budget(target),
-            "controlled": target in client_before and target in client_after,
+            "controlled": not single and target in client_before and target in client_after,
             "path_requests": len(settings["_primary_attempts"]),
             "returned_path_checks": sum(target in row["client_checks"] for row in endpoints.values()),
             "unique_paths": len({identity for _, identity in paths.values()}),
@@ -741,7 +765,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         }
     for row in endpoints.values():
         states = row["states"]
-        for url in settings["health"]:
+        for url in controls:
             if url not in controlled and states.get(url) != "success":
                 states[url] = "unknown"
             else:
@@ -749,23 +773,22 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
     if not complete:
         first = [Observation(item.identity, item.metric, item.round_started, item.observed_at, "unknown")
                  if item.result == "failed" else item for item in first]
+    if complete and not health_only and chatgpt_retry:
+        ready, expires_at = chatgpt_retry
+        if single or client_target in record["client_health_controls"]:
+            supplement_chatgpt(paths, settings, endpoints, first, ready, (expires_at - epoch_ms()) / 1000)
     reachable = {item.identity for item in first if item.metric == "health" and item.result == "success"}
     for item in first:
         if item.metric == "health" and item.result == "success":
             verified[item.identity] = item.observed_at
         elif item.metric == "health" and item.result == "failed":
             verified.pop(item.identity, None)
-    if not reachable and all(item.result != "failed" for item in first):
+    if not reachable and all(item.result != "failed" for item in first) and not single:
         return record
-    record["outage"] = not complete
-    if complete and not health_only and chatgpt_retry:
-        ready, expires_at = chatgpt_retry
-        if client_target in record["client_health_controls"]:
-            supplement_chatgpt(paths, settings, endpoints, first, ready, (expires_at - epoch_ms()) / 1000)
-    elif complete and not health_only and "exit" in settings and dasho_retry:
-        target, identities = dasho_retry
-        if target in record["client_health_controls"]:
-            retry_client_checks(paths, settings, started, endpoints, first, target, identities, liangxin_retry)
+    record["outage"] = not complete or (single and not reachable)
+    if complete and not health_only and not chatgpt_retry and "exit" in settings and legacy_retry:
+        if legacy_retry[0] in record["client_health_controls"]:
+            retry_client_checks(paths, settings, started, endpoints, first, *legacy_retry)
     record["records"].extend(asdict(item) for item in first)
     if throughput_names is not None:
         speed_paths = {name: value for name, value in paths.items() if name in throughput_names}
@@ -778,11 +801,11 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         sample_speed(speed_paths, reachable,
                      {**speed, "_stop_requested": stop_requested} if stop_requested else speed, record["speed"])
     check_stop(stop_requested)
-    record["latencies"], record["backup_latencies"] = (
-        {paths[name][1]: duration for name, (target, duration) in latencies.items() if target == endpoint}
-        for endpoint in settings["health"]
-    )
-    record["health_urls"] = settings["health"]
+    record["health_urls"] = [client_target] if single else controls
+    record["latencies"] = {paths[name][1]: duration for name, (target, duration) in latencies.items()
+                           if target == record["health_urls"][0]}
+    record["backup_latencies"] = {paths[name][1]: duration for name, (target, duration) in latencies.items()
+                                  if not single and target == controls[1]}
     record["census_completed"] = ended
     return record
 
@@ -908,28 +931,32 @@ def speed_evidence(sample, now):
         return target, band, rate, observed
 
 
-def validate_settings(settings):
+def validate_settings(settings, *, regional=False):
     def url(value, label):
         address = urlsplit(value)
         if address.scheme != "https" or not address.hostname or address.username is not None or address.fragment:
             raise ValueError(f"Invalid {label} HTTPS endpoint")
         return address.hostname
 
-    if not isinstance(settings, dict) or not {"health", "timeout", "concurrency"} <= set(settings):
+    if not isinstance(settings, dict) or not {"timeout", "concurrency"} <= set(settings):
         raise ValueError("Missing health probe settings")
     if set(settings) - {"health", "timeout", "concurrency", "exit", "speed", "chatgpt", "primary"}:
         raise ValueError("Unknown probe settings")
     if (type(settings["concurrency"]) is not int or not 1 <= settings["concurrency"] <= 12
             or not 1 <= settings["timeout"] <= 30):
         raise ValueError("Invalid probe limits")
-    if len(settings["health"]) != 2 or len({url(x, "health") for x in settings["health"]}) != 2:
+    single = "health" not in settings
+    if single and (not regional or "primary" not in settings or "chatgpt" in settings or "exit" not in settings):
+        raise ValueError("Single-target probing requires regional primary and JSON exit only")
+    if not single and (len(settings["health"]) != 2 or len({url(x, "health") for x in settings["health"]}) != 2):
         raise ValueError("Health controls require two independent hosts")
     if "exit" in settings:
         targets = settings["exit"]
-        if (not isinstance(targets, dict) or set(targets) != {"trace", "json"}
+        expected = {"json"} if single else {"trace", "json"}
+        if (not isinstance(targets, dict) or set(targets) != expected
                 or any(not isinstance(target, str) for target in targets.values())
-                or len({url(x, "exit") for x in targets.values()}) != 2):
-            raise ValueError("Exit evidence requires two independent HTTPS hosts")
+                or len({url(x, "exit") for x in targets.values()}) != len(expected)):
+            raise ValueError("Invalid exit evidence hosts")
     if "chatgpt" in settings:
         policy = settings["chatgpt"]
         if (not isinstance(policy, dict) or set(policy) != {"primary", "backup", "common"}
@@ -944,7 +971,7 @@ def validate_settings(settings):
         if settings["timeout"] < 5:
             raise ValueError("Primary HEAD requires its complete five-second budget")
         host = url(settings["primary"], "primary")
-        independent = [*settings["health"], *settings.get("exit", {}).values()]
+        independent = [*settings.get("health", []), *settings.get("exit", {}).values()]
         if "chatgpt" in settings:
             if settings["primary"] != settings["chatgpt"]["common"]:
                 raise ValueError("Primary and ChatGPT common targets must agree")

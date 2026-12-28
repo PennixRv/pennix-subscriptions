@@ -144,7 +144,7 @@ def run(kind, long_stream):
                "P28": "Pokemon|SG|28", "P29": "Pokemon|SG|29",
                **{f"D{i}": f"D|US|{i}" for i in (33, 46, 49, 60, 52, 51, 30, 31, 45, 57, 58, 59)},
                "L87": "L|US|87", "L69": "L|US|69"}
-    rates = publisher.pokemon_rates({"7": display["P7"], "8": display["P8"], "27 [3x]": display["P27"],
+    rates = publisher.multiplier_rates({"7": display["P7"], "8": display["P8"], "27 [3x]": display["P27"],
                                     "28 [3x]": display["P28"], "29 [8x]": display["P29"]})
     with ExitStack() as cleanup:
         peers = {}

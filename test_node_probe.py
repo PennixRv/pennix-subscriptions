@@ -574,6 +574,34 @@ class ProbeTest(unittest.TestCase):
         valid = sample | {"valid": True, "duration": 2, "payload_bytes": 50, "band": 5}
         self.assertEqual(speed_evidence(valid, 48 * HOUR), (1, 5, 25, 47 * HOUR))
 
+    def test_single_primary_uses_only_head_and_json_without_controls(self):
+        primary = "https://primary.test/generate_204"
+        geo = "https://geo.test/"
+        settings = validate_settings({"primary": primary, "exit": {"json": geo},
+                                      "timeout": 6, "concurrency": 1}, regional=True)
+        identity = explicit_paths([NODE])["main"][1]
+        for status in (204, 403, 429):
+            calls = []
+            def request(url, port, timeout, *, method="GET"):
+                calls.append((url, port, method))
+                reply = Download(b'{"ip":"8.8.8.8","country_code":"SG","success":true}')
+                reply.status = status if url == primary else 200
+                return nullcontext(reply)
+            with (patch("node_probe.core_tunnel", return_value=nullcontext(8111)),
+                  patch("node_probe.response", side_effect=request)):
+                row = collect_round([NODE], settings, {}, chatgpt_retry=({"SG": [identity]}, 2**53))
+            expected = [(primary, 8111, "HEAD")]
+            if status == 204:
+                expected.append((geo, 8111, "GET"))
+                self.assertEqual(row["records"][-1]["exit_checks"], {"json": "SG"})
+            elif status == 429:
+                expected.append((primary, 8111, "HEAD"))
+            self.assertEqual(calls, expected)
+            self.assertEqual(row["records"][0]["result"], "success" if status == 204 else "unknown")
+            self.assertEqual(row["health_controls"], [])
+            self.assertEqual(row["primary"]["samples"][identity][0],
+                             "success" if status == 204 else f"http_{status}")
+
     def test_probe_configuration_demands_independent_health_hosts(self):
         with self.assertRaisesRegex(ValueError, "independent"):
             validate_settings({"health": ["https://fixture.test/a", "https://fixture.test/b"],

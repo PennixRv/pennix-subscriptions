@@ -51,9 +51,12 @@ class StabilityTest(unittest.TestCase):
         self.collect = self.enterContext(patch.object(publisher, "collect_round", side_effect=self.collect_round))
 
     def collect_round(self, nodes, settings, prior, *, health_only=False, throughput_names=None,
-                      client_target=None, dasho_retry=None, liangxin_retry=None):
+                      client_target=None, legacy_retry=None, chatgpt_retry=None):
         return {"round": self.clock, "outage": False, "entry_counts": {},
-                "health_urls": self.urls, "health_controls": self.urls,
+                "health_urls": settings.get("health", [settings.get("primary")]),
+                "health_controls": settings.get("health", []),
+                **({"primary": {"url": settings["primary"], "method": "HEAD", "timeout": 5}}
+                   if "health" not in settings else {}),
                 "records": [asdict(Observation(identity, "health", self.clock, self.clock, "success"))
                             for identity in self.paths.values()],
                 "ipv4_verified": dict.fromkeys(self.paths.values(), self.clock), "speed": {}}
@@ -94,8 +97,9 @@ class StabilityTest(unittest.TestCase):
                   "purposes": ["ordinary"], "required": True, "enabled": True, "chatgpt": True}]
         self.nodes = [self.nodes[0] | {"name": "first|SG|1"}]
         self.paths = {name: path[1] for name, path in explicit_paths(self.nodes).items()}
-        self.sources = {"one": {"input": "one", "census": {"task": "first"}}}
-        self.args.probes["primary"] = self.urls[0]
+        self.sources = {"one": {"input": "one", "census": {"task": "first"},
+                                "at": datetime.fromtimestamp(self.clock / 1000, UTC).isoformat()}}
+        self.args.probes = {"primary": self.urls[0], "exit": {"json": self.urls[1]}}
         self.args.guard_downloads = True
         self.args.verify_origin = "https://fixture.test"
         shares = {kind: {"url": f"/c/?token={token * 32}&client=mihomo"}
@@ -314,7 +318,7 @@ class StabilityTest(unittest.TestCase):
             publisher.change_withdrawals("init")
             confirm({"pokemon_integration": True, "chatgpt_policy": publisher.CHATGPT_POLICY,
                      "chatgpt_order": {key: [returned, middle]},
-                     "chatgpt_priority": publisher.chatgpt_source_priority({}, {})})
+                     "chatgpt_priority": publisher.legacy_policy.priority({}, {}, publisher.CHATGPT_PRIORITY)})
             publisher.change_withdrawals("withdraw", returned, "fixture withdrawal")
             publisher.change_withdrawals("release", returned, "fixture recovered")
             excluded = self.prepare()

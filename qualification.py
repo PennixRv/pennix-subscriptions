@@ -4,6 +4,8 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
+import legacy_policy
+
 HOUR = 3_600_000
 BUSINESS = {"openai": "US", "gemini": "US", "claude": None}
 STABILITY_GAP = 300_000
@@ -23,7 +25,7 @@ class Observation:
     latency_ms: float | None = None
 
 
-def stability_deadlines(rounds, now, health_urls):
+def stability_deadlines(rounds, now, health_urls, *, single=False):
     """Three complete, separated rounds; unknown or a failed round cannot be skipped."""
     if len(rounds) != 3:
         raise ValueError("Stability requires exactly three rounds")
@@ -45,7 +47,7 @@ def stability_deadlines(rounds, now, health_urls):
                 raise ValueError("Conflicting or invalid stability observation")
             own[item.identity] = item
         controls = (row.get("outage") is False and row.get("health_urls") == health_urls
-                    and row.get("health_controls") == health_urls)
+                    and row.get("health_controls") == ([] if single else health_urls))
         passed.append({identity: item.observed_at + 12 * HOUR for identity, item in own.items()
                        if controls and item.result == "success" and now < item.observed_at + 12 * HOUR})
     return {identity: min(row[identity] for row in passed)
@@ -62,7 +64,7 @@ def exit_region(evidence, hint=None):
 
 
 def qualified_deadlines(identities, observations, now, *, census_outage=False, current_round=None,
-                        region_hints=None, pokemon_names=(), liangxin_names=()):
+                        region_hints=None, legacy=False, secondary=False):
     """Return ordinary, fresh and individual AI expiry sets for one input snapshot.
 
     Health and native unlock are independent: a recovered node may use an
@@ -114,18 +116,10 @@ def qualified_deadlines(identities, observations, now, *, census_outage=False, c
                 item = latest.get((identity, business, None))
             if not item or item.result != "success":
                 continue
-            if name in pokemon_names:
-                if (business != "openai" or item.exit_country != "SG"
-                        or not exit_evidence or exit_evidence.result != "success"):
+            if legacy:
+                country = legacy_policy.business_country(name, business, country, item, exit_evidence, secondary)
+                if country is False:
                     continue
-                country = "SG"
-            if name in liangxin_names and business == "openai":
-                if (item.exit_country != "SG" or item.latency_ms is None
-                        or not 0 < item.latency_ms < 500 or not exit_evidence
-                        or exit_evidence.result != "success" or exit_evidence.exit_country != "SG"
-                        or exit_evidence.exit_checks != {"trace": "SG", "json": "SG"}):
-                    continue
-                country = "SG"
             expiry = min(normal, item.observed_at + 12 * HOUR)
             if country:
                 if effective_country != country:

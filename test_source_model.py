@@ -52,6 +52,7 @@ class SourceModelTest(unittest.TestCase):
         self.regional()
         self.assertTrue(p.REGIONAL)
         self.assertIsNone(p.POKEMON)
+        self.assertEqual(p.SOURCE_LABELS, {"first": "First", "second": "Second", "special": "Special", "extra": "Other"})
         self.assertEqual(p.SOURCES, ("source-a", "source-b", "source-c", "source-d"))
         self.assertTrue(p.regional_source("first|SG|1")["chatgpt"])
         self.config["sources"][1].update(enabled=False)
@@ -65,7 +66,14 @@ class SourceModelTest(unittest.TestCase):
             self.load()
 
     def test_regional_membership_and_expiry_across_profiles(self):
-        args = self.regional()
+        self.regional()
+        probes = self.config["probes"]
+        del probes["health"], probes["chatgpt"], probes["exit"]["trace"]
+        args = self.load()
+        for extra in ({"health": ["https://other.test/"]}, {"chatgpt": {}},
+                      {"exit": {"trace": "https://other.test/", **probes["exit"]}}):
+            with patch.dict(probes, extra), self.assertRaises(ValueError):
+                self.load()
         now = datetime(2026, 12, 28, tzinfo=UTC)
         stamp = int(now.timestamp() * 1000)
         measured = now - timedelta(minutes=1)
@@ -91,21 +99,22 @@ class SourceModelTest(unittest.TestCase):
                                   unlock_summary=json.dumps({"providers": [
                                       {"provider": "openai", "status": "available", "region": country}]}))
             exits[identity] = "8.8.8.8"
-            endpoints[identity] = {"states": dict.fromkeys(args.probes["health"], "success"),
+            endpoints[identity] = {"states": {args.probes["primary"]: "success"},
                                    "client_checks": {args.probes["primary"]: ("success", 0.2)}}
             records.extend([Observation(identity, "health", stamp, stamp, "success"),
                             Observation(identity, "exit", stamp, stamp, "success", country, exits[identity],
-                                        {"trace": country, "json": country})])
+                                        {"json": country})])
         native = p.native_ai_observations(nodes, aliases, members, now, batch=dict.fromkeys(p.SOURCES, receipt),
                                          exits=exits)
         state = {"round": stamp, "outage": False, "records": list(map(asdict, records + native)), "speed": {},
-                 "ipv4_verified": dict.fromkeys(exits, stamp), "health_endpoints": endpoints}
+                 "ipv4_verified": dict.fromkeys(exits, stamp), "health_endpoints": endpoints,
+                 "health_urls": [args.probes["primary"]]}
         bundle = {"rule-providers": {}, "rules": ["DOMAIN,ai.test,ChatGPT",
                   f"DOMAIN,telegram.test,{p.TELEGRAM_GROUP}", f"MATCH,{p.DEFAULT}"]}
-        rates = p.pokemon_rates(aliases)
+        rates = p.multiplier_rates(aliases)
         self.assertIsNone(rates[aliases["[5.01x]"]])
-        self.assertIsNone(p.pokemon_rates({"plain": aliases["[5x]"], "[5x]": aliases["[5x]"]})[aliases["[5x]"]])
-        self.assertEqual(p.pokemon_rates({"plain": aliases["[5x]"]})[aliases["[5x]"]], (Decimal(1), False))
+        self.assertIsNone(p.multiplier_rates({"plain": aliases["[5x]"], "[5x]": aliases["[5x]"]})[aliases["[5x]"]])
+        self.assertEqual(p.multiplier_rates({"plain": aliases["[5x]"]})[aliases["[5x]"]], (Decimal(1), False))
         paths = explicit_paths(nodes)
         eligible, _ = p.regional_routes(paths, native, rates, set())
         self.assertNotIn(paths[aliases["[5.01x]"]][1], eligible)
@@ -147,6 +156,34 @@ class SourceModelTest(unittest.TestCase):
             nodes, aliases, members, now, batch=dict.fromkeys(p.SOURCES, receipt), exits=exits)))
         for raw, wire in render().values():
             self.assertFalse(any(n["name"].endswith(("|1", "|5")) for n in wire[0]))
+
+        # Replace the first provider, retire one, add another and rename the dedicated source.
+        sources = self.config["sources"]
+        sources[0].update(id="north", name="North", source="new-source", job="new-census")
+        sources[2].update(name="Reserve")
+        sources[3]["enabled"] = False
+        sources.append(sources[0] | {"id": "south", "name": "South", "source": "another-source"})
+        self.load()
+        nodes.pop()
+        del members["other"], aliases["other"]
+        nodes[0]["name"] = aliases["plain"] = "north|SG|1"
+        nodes[2]["name"] = aliases["slow"] = "south|SG|3"
+        members["plain"].update(source="new-source")
+        members["slow"].update(source="another-source", delay_time=100)
+        nodes[4]["server"] = "192.0.2.5"
+        endpoints[path]["client_checks"][args.probes["primary"]] = ("success", 0.2)
+        rates = p.multiplier_rates(aliases)
+        state["records"] = list(map(asdict, records + p.native_ai_observations(
+            nodes, aliases, members, now, batch=dict.fromkeys(p.SOURCES, receipt), exits=exits)))
+        for raw, wire in render().values():
+            groups = {g["name"]: g for g in p.guarded_at(raw, wire, stamp)["proxy-groups"]}
+            self.assertEqual(set(groups["ChatGPT SG"]["proxies"]),
+                             {"North|SG|1", "South|SG|3", "Reserve|SG|5×|5", "Reserve|SG|1×|6"})
+            self.assertEqual(groups[p.DEFAULT]["proxies"],
+                             [f"{p.DEFAULT} {label}" for label in ("North", "Second", "South")])
+            self.assertFalse(any("Other" in name or "First" in name for name in groups))
+            self.assertFalse(any(n.startswith("Reserve|") for g in groups.values()
+                                 if g["name"] not in p.REGIONAL_POOLS.values() for n in g["proxies"]))
 
     def test_add_remove_and_replace_sources_reach_fetch_bindings_and_rendering(self):
         self.load()
