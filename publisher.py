@@ -74,6 +74,9 @@ ROOT_DNS = {kind: {} for kind in ROOTS}
 PC_TUN_MTU = None
 SOURCES = ("source-a", "source-b")
 SOURCE_MODEL = None
+REGIONAL = False
+REGIONAL_POOLS = {"SG": "ChatGPT SG", "US": "ChatGPT US"}
+REGIONAL_LIMITS = {"SG": 500, "US": 1500}
 POKEMON = None
 SOURCE_LABELS = {"D": "Dasho", "L": "Liangxin", "Pokemon": "Pokemon"}
 CHATGPT = "ChatGPT"
@@ -177,7 +180,7 @@ def promotion_environment():
 
 
 def load_configuration(path):
-    global API, PREFIX, ROOT_DNS, PC_TUN_MTU, SOURCES, POKEMON, INVENTORY_CIDR, SOURCE_MODEL
+    global API, PREFIX, ROOT_DNS, PC_TUN_MTU, SOURCES, POKEMON, INVENTORY_CIDR, SOURCE_MODEL, REGIONAL
     global SOURCE_LABELS, CHATGPT_SG, CHATGPT_LIANGXIN, CHATGPT_DASHO, CHATGPT_PRIORITY, CHATGPT_SOURCE_ORDER
     config = json.loads(path.read_bytes())
     fields = {"api", "verify_origin", "geo_origin", "domain", "prefix", "sources",
@@ -201,9 +204,14 @@ def load_configuration(path):
         raise ValueError("Invalid home DNS suffix")
     names = config["sources"]
     SOURCE_MODEL = None
+    REGIONAL = False
     SOURCE_LABELS = {"D": "Dasho", "L": "Liangxin", "Pokemon": "Pokemon"}
     if isinstance(names, list):
         SOURCE_MODEL = load_source_model(config)
+        REGIONAL = config["policy_mode"] == "regional"
+    if REGIONAL:
+        SOURCE_LABELS.update({row["prefix"]: row["name"] for row in SOURCE_MODEL})
+    elif SOURCE_MODEL is not None:
         names = {role: next(row["source"] for row in SOURCE_MODEL if row["prefix"] == role)
                  for role in ("D", "L")}
         dedicated = next((row for row in SOURCE_MODEL if row["prefix"] == "Pokemon"), None)
@@ -220,7 +228,7 @@ def load_configuration(path):
     CHATGPT_PRIORITY = (CHATGPT_SG, CHATGPT_LIANGXIN)
     CHATGPT_SOURCE_ORDER = {f"{CHATGPT} {SOURCE_LABELS[src]}": f"🤖 ChatGPT · {SOURCE_LABELS[src]}"
                            for src in ("D", "L")}
-    if (not isinstance(names, dict) or set(names) != {"D", "L"}
+    if not REGIONAL and (not isinstance(names, dict) or set(names) != {"D", "L"}
             or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name)
                    for name in names.values()) or names["D"] == names["L"]):
         raise ValueError("Invalid D/L source mapping")
@@ -229,8 +237,8 @@ def load_configuration(path):
         raise ValueError("Inventory whitelist must identify one host")
     API = config["api"]
     PREFIX = config["prefix"]
-    SOURCES = (names["D"], names["L"])
-    if SOURCE_MODEL is not None:
+    SOURCES = tuple(row["source"] for row in SOURCE_MODEL if row["enabled"]) if REGIONAL else (names["D"], names["L"])
+    if SOURCE_MODEL is not None and not REGIONAL:
         SOURCES += tuple(row["source"] for row in SOURCE_MODEL if row["enabled"]
                          and row["prefix"] not in {"D", "L", "Pokemon"})
     ROOT_DNS = config["dns_overrides"]
@@ -257,30 +265,37 @@ def load_configuration(path):
         raise ValueError("Invalid guarded Pokemon source and job")
     POKEMON = pokemon
     probes = validate_settings(config["probes"]) if "probes" in config else None
-    if probes and "chatgpt" in probes and not POKEMON:
+    if REGIONAL and (not probes or not {"primary", "exit", "chatgpt"} <= probes.keys()):
+        raise ValueError("Regional policy requires primary, backup and exit probes")
+    if probes and "chatgpt" in probes and not (POKEMON or REGIONAL):
         raise ValueError("ChatGPT dedicated probes require the guarded three-source publisher")
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
                               verify_origin=config["verify_origin"], guard_downloads=guard_downloads,
-                              probes=probes, promotion=promotion_environment())
+                              probes=probes, promotion=None if REGIONAL else promotion_environment())
 
 
 def load_source_model(config):
-    if config.get("version") != 2 or config.get("policy_mode") != "compatibility" or "pokemon" in config:
-        raise ValueError("Source lists require version 2 and explicit compatibility policy")
+    regional = config.get("version") == 3 and config.get("policy_mode") == "regional"
+    legacy = config.get("version") == 2 and config.get("policy_mode") == "compatibility"
+    if not (legacy or regional) or "pokemon" in config:
+        raise ValueError("Source lists require version 2 compatibility or version 3 regional policy")
+    if regional and ("roles" in config or "native_unlock_job" in config):
+        raise ValueError("Regional policy binds jobs per source, not by legacy roles")
     roles = config.get("roles")
-    if (not isinstance(roles, dict) or not {"primary", "secondary"} <= roles.keys()
+    if legacy and (not isinstance(roles, dict) or not {"primary", "secondary"} <= roles.keys()
             or roles.keys() - {"primary", "secondary", "dedicated"}
             or any(not isinstance(value, str) for value in roles.values())
             or len(set(roles.values())) != len(roles)):
         raise ValueError("Compatibility policy supports two ordinary roles and at most one dedicated role")
     prefixes = {value: {"primary": "D", "secondary": "L", "dedicated": "Pokemon"}[role]
-                for role, value in roles.items()}
+                for role, value in (roles or {}).items()}
     result, ids, native, labels = [], set(), set(), set()
     for row in config["sources"]:
         fields = {"id", "name", "source", "job", "enabled", "required", "purposes"}
-        if (not isinstance(row, dict) or set(row) - {"cost", "cost_limit"} != fields
+        optional = {"chatgpt", "multiplier_limit"} if regional else {"cost", "cost_limit"}
+        if (not isinstance(row, dict) or set(row) - optional != fields
                 or not isinstance(row["id"], str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", row["id"])
-                or row["id"] in ids or row["id"] in {"script", "version", "variants"}
+                or row["id"] in ids or row["id"] in {"script", "version", "variants", "runtime"}
                 or not isinstance(row["name"], str) or not plain_group_name(row["name"])
                 or row["name"] in labels | {"Primary", "Secondary", "Dedicated"}
                 or not isinstance(row["source"], str)
@@ -290,8 +305,18 @@ def load_source_model(config):
                 or not row["job"].strip() or len(row["job"]) > 128):
             raise ValueError("Invalid or duplicate source declaration")
         prefix = prefixes.get(row["id"], row["id"])
-        dedicated = prefix == "Pokemon"
-        if (row["purposes"] != (["chatgpt"] if dedicated else ["ordinary"])
+        dedicated = row["purposes"] == ["chatgpt"] if regional else prefix == "Pokemon"
+        if regional:
+            limit = row.get("multiplier_limit")
+            if (row["purposes"] not in (["ordinary"], ["chatgpt"])
+                    or type(row.get("chatgpt", True)) is not bool
+                    or (dedicated and not row.get("chatgpt", True))
+                    or ("multiplier_limit" in row and (type(limit) not in (int, float)
+                                                      or not isfinite(limit) or limit <= 0))
+                    or (dedicated and "multiplier_limit" not in row)):
+                raise ValueError("Invalid regional source purpose or multiplier limit")
+            row = {"chatgpt": True, **row}
+        elif (row["purposes"] != (["chatgpt"] if dedicated else ["ordinary"])
                 or (prefix in {"D", "L"} and not (row["enabled"] and row["required"]))
                 or (dedicated and not row["enabled"])
                 or (not dedicated and row["job"] != config.get("native_unlock_job"))):
@@ -307,6 +332,10 @@ def load_source_model(config):
         native.add(row["source"])
         labels.add(row["name"])
         result.append(row | {"prefix": prefix})
+    if regional:
+        if not any(row["enabled"] and row["purposes"] == ["ordinary"] for row in result):
+            raise ValueError("Regional publication requires an enabled ordinary source")
+        return result
     if not set(roles.values()) <= ids:
         raise ValueError("Compatibility role references an undeclared source")
     return sorted(result, key=lambda row: ({"D": 0, "L": 1, "Pokemon": 2}.get(row["prefix"], 3), row["id"]))
@@ -328,6 +357,11 @@ def source_prefix(source):
     if SOURCE_MODEL is not None:
         return next(row["prefix"] for row in SOURCE_MODEL if row["source"] == source)
     return ("D", "L")[SOURCES.index(source)] if source in SOURCES else "Pokemon"
+
+
+def regional_source(name):
+    prefix = name.split("|", 1)[0]
+    return next(row for row in SOURCE_MODEL if row["enabled"] and row["prefix"] == prefix)
 
 
 def source_binding(source):
@@ -357,7 +391,7 @@ def source_integrated(record, source):
 def uses_withdrawals():
     release = HOME / "guarded-release.json"
     previous = json.loads(release.read_bytes()) if release.exists() else {}
-    return bool(POKEMON or (HOME / WITHDRAWALS).exists() or "chatgpt_withdrawals" in previous)
+    return bool(REGIONAL or POKEMON or (HOME / WITHDRAWALS).exists() or "chatgpt_withdrawals" in previous)
 
 
 class SourceFieldsUnavailable(RuntimeError):
@@ -935,7 +969,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
 
     def read(db):
         try:
-            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON),
+            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON or REGIONAL),
                                      include_pokemon=bool(POKEMON and include_pokemon is not False))
         except PokemonFieldsPending:
             if include_pokemon:
@@ -943,8 +977,27 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
             if diagnostics is not None:
                 diagnostics["optional_source"] = "inventory_conflict"
             members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON))
-        batch = native_unlock_batch(db, job, now, after)
-        _, start, _ = batch
+        jobs = {}
+        for source in SOURCES:
+            binding = source_binding(source)["job"] if REGIONAL else job
+            jobs.setdefault(binding, []).append(source)
+        batches = {}
+        for binding, names in jobs.items():
+            services = ("openai",) if REGIONAL else AI_SERVICE.values()
+            try:
+                receipt = native_unlock_batch(db, binding, now, after, providers=services)
+            except NativeUnlockPending:
+                if not REGIONAL or any(required_source(s) or not source_integrated(previous_release, s)
+                                       for s in names):
+                    raise
+                if diagnostics is not None:
+                    diagnostics.setdefault("absent_sources", []).extend(names)
+                continue
+            batches.update(dict.fromkeys(names, receipt))
+        if not batches:
+            raise NativeUnlockPending("No completed source census")
+        batch = next(iter(batches.values()))
+        start = batch[1]
         local = start.astimezone(timezone(timedelta(hours=8)))
         cycle = local.replace(hour=local.hour // 6 * 6, minute=0, second=0, microsecond=0)
         global_settings = [tuple(row) for row in db.execute(
@@ -953,10 +1006,14 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
                    'global_protocol_whitelist','global_protocol_blacklist',
                    'global_node_name_preprocess','cross_airport_dedup_enabled') ORDER BY key"""
         )]
-        sources, degraded, attempts, airport_ids = {}, [], [], set()
+        if REGIONAL and any(row[1] < cycle or row[1] >= cycle + timedelta(hours=6)
+                            for row in batches.values()):
+            raise NativeUnlockPending("Source censuses belong to different publication cycles")
+        sources, degraded, attempts, airport_ids = {}, [], [], {}
         census_members = dict(members)
 
         def read_source(source):
+            start = batches[source][1]
             airports = db.execute(
                 f"SELECT id, success_count, last_run_time, {SOURCE_SETTINGS} "
                 "FROM airports WHERE name=? AND enabled=1", (source,)
@@ -964,7 +1021,7 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
             if len(airports) != 1:
                 raise RuntimeError("Expected exactly one enabled native source")
             airport, expected, stamp, *settings = airports[0]
-            airport_ids.add(airport)
+            airport_ids[source] = airport
             current = {name: row for name, row in members.items() if row["source"] == source}
             actual = {row[0] for row in db.execute("SELECT id FROM nodes WHERE source_id=?", (airport,))}
             if len(actual) != expected or actual != {row["id"] for row in current.values()}:
@@ -1015,6 +1072,9 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
                 sources[source] = sources[source] | {"binding": source_binding(source)}
             attempts.append([source, fingerprint, stamp, tuple(latest)])
         for source in SOURCES:
+            if source not in batches:
+                members = {name: row for name, row in members.items() if row["source"] != source}
+                continue
             try:
                 read_source(source)
             except NativeUnlockPending:
@@ -1033,10 +1093,32 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
                 sources.pop(source, None)
         # Include the latest attempts/commits, even if using previously verified input.
         dl_batch = (batch[0], start.replace(microsecond=0), batch[2])
-        if POKEMON or SOURCE_MODEL is not None:
+        if REGIONAL:
+            dl_batch = {}
+            for binding, names in jobs.items():
+                if names[0] not in batches:
+                    continue
+                whole = {name: row for name, row in census_members.items() if row["source"] in names}
+                verified = native_unlock_batch(db, binding, now, after, providers=("openai",), count=len(whole))
+                if verified != batches[names[0]] or not set(names) <= airport_ids.keys():
+                    raise NativeUnlockPending("Regional census binding changed")
+                scope = verify_native_census(db, binding, verified, {airport_ids[s] for s in names}, whole,
+                                             ("openai",), primary_url=primary_url)
+                task, began, ended = verified
+                for source in names:
+                    if source not in sources:
+                        continue
+                    dl_batch[source] = (task, began.replace(microsecond=0), ended)
+                    sources[source].update(
+                        census={"task": task, "start": began.isoformat(), "end": ended.isoformat()},
+                        chatgpt_observed=snapshot_stamp([tuple(scope), sorted(
+                            (row["id"], row["latency_check_at"], row["delay_time"], row["delay_status"],
+                             row["unlock_check_at"], row["unlock_summary"], row["landing_ip"])
+                            for row in whole.values() if row["source"] == source)]))
+        elif POKEMON or SOURCE_MODEL is not None:
             required = {name: row for name, row in census_members.items() if row["source"] in SOURCES}
             verified = native_unlock_batch(db, job, now, after, count=len(required))
-            scope = verify_native_census(db, job, verified, airport_ids, required, AI_SERVICE.values(),
+            scope = verify_native_census(db, job, verified, set(airport_ids.values()), required, AI_SERVICE.values(),
                                          primary_url=primary_url)
             for source in SOURCES:
                 if source not in sources:
@@ -1145,6 +1227,31 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
                 counts[category] = counts.get(category, 0) + 1
             region = result.get("region")
             region = region.strip().upper() if isinstance(region, str) else None
+            if REGIONAL:
+                source_config = regional_source(name)
+                if not source_config["chatgpt"] or receipt is None or provider != "openai":
+                    continue
+                latency = row.get("delay_time")
+                measured = native_time(row.get("latency_check_at"))
+                if (status != "available" or region not in REGIONAL_LIMITS
+                        or row["delay_status"] != "success" or type(latency) not in (int, float)
+                        or not 0 < latency < REGIONAL_LIMITS[region]
+                        or not measured or not receipt[1] <= measured <= receipt[2]
+                        or (source_config["purposes"] == ["chatgpt"]
+                            and (not row["landing_ip"] or not prospective and observed != row["landing_ip"]))):
+                    conflicts.add(name)
+                    continue
+                until = min(expiry, age_window(row["latency_check_at"], now) or 0)
+                if not until:
+                    conflicts.add(name)
+                    continue
+                item = Observation(identity, provider, until - 12 * HOUR, until - 12 * HOUR,
+                                   "success", region, native_name=name, latency_ms=latency)
+                key = name, provider
+                if key in latest and latest[key] != item:
+                    conflicts.add(name)
+                latest[key] = item
+                continue
             if chatgpt_denied is not None and provider == "openai" and receipt is not None:
                 required = "SG" if name.startswith(("L|", "Pokemon|")) else "US"
                 explicit = status in ("restricted", "unavailable")
@@ -1212,7 +1319,7 @@ def native_ai_observations(proxies, aliases, members, now, *, batch=None, exits=
         chatgpt_denied.update(name for name, (_, denied) in verdicts.items() if denied)
         chatgpt_denied.update(name for name, (_, denied) in latency_verdicts.items() if denied)
         chatgpt_denied.update(conflicts)
-    return list(latest.values())
+    return [item for item in latest.values() if not REGIONAL or item.native_name not in conflicts]
 
 
 def groups(targets, proxies, *, managed):
@@ -1384,7 +1491,20 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, 
         root = groups_by_name[name]
         members = root["proxies"]
         expiry = group_until.get(name, {})
-        if root["type"] == "fallback":
+        if REGIONAL and name == CHATGPT:
+            if root["type"] != "fallback" or members != list(REGIONAL_POOLS.values()) or expiry:
+                raise ValueError("Regional policy requires ordered SG and US pools")
+            seen = set()
+            for pool_name in members:
+                pool = groups_by_name[pool_name]
+                eligible = group_until[pool_name]
+                leaves = pool["proxies"]
+                if (pool["type"] != "url-test" or len(leaves) != len(set(leaves))
+                        or (set(leaves) != set(eligible) if eligible else leaves != ["REJECT"])
+                        or seen & eligible.keys() or any(eligible[n] > node_until[n] for n in eligible)):
+                    raise ValueError("Invalid regional pool membership")
+                seen.update(eligible)
+        elif root["type"] == "fallback":
             full_names = f"{name} {SOURCE_LABELS['D']}" in groups_by_name
             expected = [(f"{name} {SOURCE_LABELS[src] if full_names else src}",
                          SOURCE_LABELS[src] if full_names else src,
@@ -1430,6 +1550,18 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, 
     if any(set(members) - nodes for members in dependencies.values()):
         raise ValueError("Guarded dialers must reference explicit nodes")
     dependencies.update({name: group["proxies"] for name, group in groups_by_name.items()})
+    if REGIONAL:
+        if CHATGPT not in groups_by_name:
+            raise ValueError("Missing regional ChatGPT group")
+        labels = {row["name"] for row in SOURCE_MODEL if row["enabled"] and row["purposes"] == ["chatgpt"]}
+        dedicated = {name for name in nodes if name.split("|", 1)[0] in labels}
+        pools = set(REGIONAL_POOLS.values())
+        if (not dedicated <= seen or rule_targets(profile["rules"]) & (dedicated | pools | {"GLOBAL"})
+                or any((dedicated.intersection(refs) and name not in pools)
+                       or (pools.intersection(refs) and name != CHATGPT)
+                       or CHATGPT in refs or (name in dedicated and refs)
+                       for name, refs in dependencies.items())):
+            raise ValueError("Dedicated nodes may only serve ChatGPT")
     if pokemon_policy:
         pokemon = {name for name in nodes if name.startswith(SOURCE_LABELS["Pokemon"] + "|")}
         eligibility = group_until.get(CHATGPT_SG, {})
@@ -1519,11 +1651,16 @@ def pokemon_rates(aliases):
     rates = {}
     invalid = set()
     for original, name in aliases.items():
-        if not name.startswith("Pokemon|"):
+        if REGIONAL:
+            if "multiplier_limit" not in regional_source(name):
+                continue
+        elif not name.startswith("Pokemon|"):
             continue
         text = normalize("NFKC", original).replace("【", "[").replace("】", "]")
         marks = rates.setdefault(name, set())
+        unmarked = True
         for match in re.finditer(r"\[\s*([0-9]+(?:\.[0-9]+)?)\s*[xX×]\s*\]", text):
+            unmarked = False
             number = Decimal(match[1])
             if number <= 0:
                 invalid.add(name)
@@ -1532,6 +1669,10 @@ def pokemon_rates(aliases):
         residual = re.sub(r"\[\s*[0-9]+(?:\.[0-9]+)?\s*[xX×]\s*\]", "", text)
         if re.search(r"(?i)(?:\d\s*[x×](?![a-z])|[×]\s*\d|\[\s*[x×](?:\s*\d|\s*\])|\d\s*倍"
                      r"|\[[^]\n]*(?:[x×]|倍)\s*\])", residual):
+            invalid.add(name)
+        if REGIONAL and unmarked:
+            marks.add(Decimal(1))
+        if REGIONAL and any(value > Decimal(str(regional_source(name)["multiplier_limit"])) for value in marks):
             invalid.add(name)
     return {name: (None if name in invalid or len(marks) > 1 else
                    (next(iter(marks)), True) if marks else (Decimal(1), False))
@@ -1576,7 +1717,7 @@ def source_regions(aliases):
     return {name: next(iter(clues)) for name, clues in by_name.items() if len(clues) == 1}
 
 
-def display_labels(config, ordinary, deadlines, regions, operators, *, full_names=False):
+def display_labels(config, ordinary, deadlines, regions, operators, *, full_names=False, runtime=None):
     labels = {}
     for name in ordinary:
         match = re.fullmatch(r"([A-Za-z0-9-]+)\|(?:[A-Z]{2}\|)?([0-9]+)", name)
@@ -1586,6 +1727,8 @@ def display_labels(config, ordinary, deadlines, regions, operators, *, full_name
             hint = operators.get(name)
             source = SOURCE_LABELS.get(match[1], match[1]) if full_names else match[1]
             labels[name] = "|".join(part for part in (source, region, hint, match[2]) if part)
+            if runtime is not None:
+                labels[name] += f"|r{runtime[name]}"
     if len({labels.get(name, name) for name in ordinary}) != len(ordinary):
         raise ValueError("Exit labels collide with an existing stable number")
     for node in config["proxies"]:
@@ -1600,6 +1743,8 @@ def display_labels(config, ordinary, deadlines, regions, operators, *, full_name
 
 
 def pokemon_path(path):
+    if REGIONAL:
+        return any(regional_source(hop["name"])["purposes"] == ["chatgpt"] for hop in path)
     return any(hop["name"].startswith("Pokemon|") for hop in path)
 
 
@@ -1645,12 +1790,76 @@ def report_chatgpt_shadow(sample, order, service_deadlines, identities, rates, p
         SHADOW_LOGGER.info("ChatGPT stability shadow slot_ms=%s report=%s", slot_ms, payload)
 
 
+def regional_members(paths, ordinary, records, observations, rates, blocked, retained, target, now):
+    """One physical route, one pool. Native unlock and price must agree across its aliases."""
+    pools = {name: {} for name in REGIONAL_POOLS.values()}
+    aliases = {}
+    for name, (chain, identity) in paths.items():
+        aliases.setdefault(identity, []).append(name)
+    conflicting = {identity for identity, names in aliases.items()
+                   if len({regional_source(n)["purposes"][0] for n in names}) > 1}
+    for name, (chain, _) in paths.items():
+        if any(paths[hop["name"]][1] in conflicting for hop in chain):
+            ordinary.pop(name, None)
+    native = {item.native_name: item for item in records if item.metric == "openai" and item.result == "success"}
+    exits = {}
+    for item in records:
+        if item.metric == "exit" and item.round_started == observations["round"]:
+            exits[item.identity] = item
+    for identity, names in aliases.items():
+        if identity in blocked or not all(n in ordinary and len(paths[n][0]) == 1 for n in names):
+            continue
+        configs = [regional_source(n) for n in names]
+        if not all(row["chatgpt"] and n in native for n, row in zip(names, configs)):
+            continue
+        evidence = [native[n] for n in names]
+        country = evidence[0].exit_country
+        if (country not in REGIONAL_POOLS or any(item.exit_country != country or item.identity != identity
+                or item.latency_ms is None or not 0 < item.latency_ms < REGIONAL_LIMITS[country]
+                for item in evidence)):
+            continue
+        costs = {rates.get(n) for n in names}
+        if (len(costs) != 1 or any("multiplier_limit" in row and not rates.get(n)
+                                   for n, row in zip(names, configs))):
+            continue
+        exit = exits.get(identity)
+        if (not exit or exit.result != "success" or exit.exit_country != country
+                or exit.exit_checks != {"trace": country, "json": country}):
+            continue
+        health = observations["health_endpoints"].get(identity, {})
+        states = health.get("states", {})
+        if len(states) != 2 or set(states.values()) != {"success"}:
+            continue
+        pool = REGIONAL_POOLS[country]
+        expiry = min(*(ordinary[n] for n in names), *(item.observed_at + 12 * HOUR for item in evidence),
+                     exit.observed_at + 12 * HOUR)
+        if "first_exit" in health:
+            expiry = min(expiry, health["first_exit"]["observed_at"] + 12 * HOUR)
+        status, seconds = health.get("client_checks", {}).get(target, ("unknown", None))
+        if retained is not None:
+            if status == "failed":
+                continue
+            expiry = min(expiry, retained.get(pool, {}).get(identity, 0))
+        elif status != "success" or type(seconds) not in (float, int) or not 0 < seconds < 5:
+            continue
+        if expiry > now:
+            member = min(names)
+            pools[pool][member] = expiry
+            if configs[0]["purposes"] == ["chatgpt"]:
+                ordinary[member] = expiry
+    selected = set().union(*(pool.keys() for pool in pools.values()))
+    for name, (path, _) in paths.items():
+        if pokemon_path(path) and name not in selected:
+            ordinary.pop(name, None)
+    return pools
+
+
 def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, operators=None,
                  region_hints=None, stable=None, full_names=False, withdrawals=None,
                  preferred_order=None, orders=None, rates=None, released=(),
                  priority=None, previous_priority=None, shadow_sample=None, chatgpt_health_url=None,
                  retain_chatgpt=None, denied_chatgpt=(), ranking_context=None, ranking=None,
-                 primary_health_url=None):
+                 primary_health_url=None, runtime=None):
     ipv4 = observations["ipv4_verified"]
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
     paths = explicit_paths(proxies)
@@ -1672,7 +1881,10 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                 if all(hop["name"] in ordinary for hop in paths[name][0])}
     blocked = {identity for identity, row in (withdrawals or {}).items() if row["state"] == "withdrawn"}
     retained_pokemon = (retain_chatgpt or {}).get(CHATGPT_SG, {})
-    if full_names:
+    if REGIONAL:
+        regional = regional_members(paths, ordinary, records, observations, rates or {}, blocked, retain_chatgpt,
+                                    primary_health_url, now)
+    elif full_names:
         rates = rates or {}
         ordinary = {name: (min(expiry, businesses["openai"].get(name, retained_pokemon.get(identities[name])))
                            if name in pokemon_names else expiry)
@@ -1793,8 +2005,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
 
     def source_pools(name, members):
         pools = []
-        prefixes = ("D", "L")
-        if SOURCE_MODEL is not None and name != CHATGPT:
+        prefixes = ordinary_prefixes if REGIONAL else ("D", "L")
+        if not REGIONAL and SOURCE_MODEL is not None and name != CHATGPT:
             prefixes += tuple(row["prefix"] for row in SOURCE_MODEL
                               if row["enabled"] and row["prefix"] not in {"D", "L", "Pokemon"})
         for source in prefixes:
@@ -1844,6 +2056,9 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     roots = []
     ordinary_prefixes = (("D", "L") if SOURCE_MODEL is None else tuple(
         row["prefix"] for row in SOURCE_MODEL if row["enabled"] and row["prefix"] != "Pokemon"))
+    if REGIONAL:
+        ordinary_prefixes = tuple(row["prefix"] for row in SOURCE_MODEL
+                                  if row["enabled"] and row["purposes"] == ["ordinary"])
     special_fallback = ([f"{DEFAULT} {SOURCE_LABELS[source]}" for source in ordinary_prefixes]
                         if full_names or SOURCE_MODEL is not None else [DEFAULT])
     for group in config["proxy-groups"]:
@@ -1853,6 +2068,9 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         if name == DEFAULT:
             pools = source_pools(name, ordinary)
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
+        elif REGIONAL and name == CHATGPT:
+            pools = [test_pool(pool, members, chatgpt=True) for pool, members in regional.items()]
+            group = {"name": name, "type": "fallback", "proxies": pools, **chatgpt_test}
         elif name in AI_SERVICE:
             members = {node: businesses[AI_SERVICE[name]][node]
                        for node in sorted(businesses[AI_SERVICE[name]],
@@ -1941,21 +2159,22 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
         roots.append(group)
     config["proxy-groups"] = [*roots, *auto_groups]
     for group in config["proxy-groups"]:
-        if group["type"] == "fallback":
+        if group["type"] == "fallback" or (REGIONAL and group["name"] in REGIONAL_POOLS.values()):
             group["interval"] = 60
     if "round" in observations:
         rate_labels = {name: format(rate[0].normalize(), "f") + "×"
                        for name, rate in (rates or {}).items() if rate and rate[1]}
         ordinary, service_deadlines = display_labels(config, ordinary, service_deadlines, regions,
                                                     (operators or {}) | rate_labels,
-                                                    full_names=full_names or SOURCE_MODEL is not None)
+                                                    full_names=full_names or SOURCE_MODEL is not None,
+                                                    runtime=runtime)
     profiles = derive_profiles(config, ROOT_DNS, PC_TUN_MTU)
     if PHONE in profiles:
         for group in profiles[PHONE]["proxy-groups"]:
             if "interval" in group:
                 group["interval"] = 120 if group["interval"] == 60 else 600
     result = {
-        kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names,
+        kind: guarded_template(profile, ordinary, service_deadlines, pokemon_policy=full_names and not REGIONAL,
                                chatgpt_priority=priority["order"] if priority is not None else None,
                                chatgpt_groups=ranking["order"] if ranking else None)
         for kind, profile in profiles.items()
@@ -2279,6 +2498,8 @@ def enabled_airports(*, inventory=False):
     def read(db):
         airports = []
         for source in (*SOURCES, POKEMON["source"]) if inventory and POKEMON else SOURCES:
+            if REGIONAL and not inventory and source_binding(source)["purposes"] == ["chatgpt"]:
+                continue
             rows = db.execute("SELECT id FROM airports WHERE name=? AND enabled=1", (source,)).fetchall()
             if len(rows) != 1:
                 raise RuntimeError(f"Expected exactly one enabled source: {source}")
@@ -2329,7 +2550,7 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
         raise RuntimeError("Existing restricted native inventory is required")
     def read_inventory():
         return {name: row for name, row in snapshot(allow_empty_source=source_fields_degraded is not None,
-                        include_pokemon=bool(POKEMON and include_pokemon), committed_fields=bool(POKEMON)).items()
+                        include_pokemon=bool(POKEMON and include_pokemon), committed_fields=bool(POKEMON or REGIONAL)).items()
                 if row["source"] not in excluded_sources}
 
     members = read_inventory()
@@ -2422,10 +2643,13 @@ def preview(args, *, native_after=None, scheduled_slot=None, stop_requested=None
 
 
 def stability_binding(paths, sources, probes):
-    return snapshot_stamp({"policy": CHATGPT_POLICY if POKEMON else 2, "paths": paths, "probes": probes,
+    return snapshot_stamp({"policy": "regional" if REGIONAL else CHATGPT_POLICY if POKEMON else 2,
+                           "paths": paths, "probes": probes,
                            **({"source_model": source_model_stamp()} if SOURCE_MODEL is not None else {}),
                            **({"source_labels": SOURCE_LABELS} if SOURCE_MODEL is not None else {}),
                            **({"dasho_native_max_ms": DASHO_NATIVE_MAX_MS} if POKEMON else {}),
+                           **({"censuses": {name: source["census"] for name, source in sources.items()}}
+                              if REGIONAL else {}),
                            "sources": [[name, source["input"], source.get("chatgpt_observed"), source.get("observed")]
                                        for name, source in sorted(sources.items())]})
 
@@ -2488,6 +2712,15 @@ def ranking_context(previous, probes, at, *, retained=False, promotion=stability
 
 
 def verify_ranking(candidate, args, *, rebuild=False, recover=False):
+    if REGIONAL:
+        if rebuild:
+            slot = candidate["stability"].get("slot")
+            rebuilt = build_preview(args, revalidate=True, native_after=datetime.fromisoformat(slot) if slot else None)
+            if any(rebuilt[key] != candidate[key] for key in (
+                    "sources", "source_revision", "inventory", "registry", "source_fields", "chatgpt_policy",
+                    "chatgpt_health_url", "chatgpt_withdrawals", "templates", "snapshots", "stability")):
+                raise RuntimeError("Regional qualification differs from the frozen candidate")
+        return
     decision = candidate.get("chatgpt_ranking")
     if decision is None:
         return  # Legacy pending transactions must remain recoverable.
@@ -2558,7 +2791,7 @@ def confirmed_chatgpt(release, now):
             if groups[CHATGPT]["url"] != old_url or groups[CHATGPT]["expected-status"] != 204:
                 return old_url, {}
             current = {}
-            for pool in (*CHATGPT_PRIORITY, CHATGPT_DASHO):
+            for pool in (REGIONAL_POOLS.values() if REGIONAL else (*CHATGPT_PRIORITY, CHATGPT_DASHO)):
                 if pool not in groups:
                     continue
                 if groups[pool]["url"] != old_url or groups[pool]["expected-status"] != 204:
@@ -2634,6 +2867,9 @@ def verify_stability(candidate, args):
     """Check the same private proof at promotion, not only when rendering."""
     if uses_withdrawals() and candidate.get("chatgpt_withdrawals") != read_withdrawals()["revision"]:
         raise RuntimeError("ChatGPT withdrawal policy changed; rebuild the guarded candidate")
+    if REGIONAL and (candidate.get("chatgpt_policy") != "regional"
+                     or candidate.get("chatgpt_health_url") != args.probes["primary"]):
+        raise RuntimeError("Regional policy or probe changed")
     if POKEMON and (candidate.get("chatgpt_policy") != CHATGPT_POLICY
                     or not isinstance(candidate.get("chatgpt_priority"), dict)):
         raise RuntimeError("Regenerate the guarded preview with ChatGPT source priority evidence")
@@ -2681,7 +2917,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                         or not isinstance(preparation.get("rounds"), list)
                         or len(preparation["rounds"]) > 3):
         raise RuntimeError("Invalid private stability preparation")
-    policy_version = CHATGPT_POLICY if POKEMON else 2
+    policy_version = "regional" if REGIONAL else CHATGPT_POLICY if POKEMON else 2
     uncommitted = (preparation.get("policy") == policy_version
                    and preparation.get("slot") == slot and preparation.get("rounds")
                    and epoch_ms() < preparation["rounds"][0]["round"] + 12 * HOUR
@@ -2695,7 +2931,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                    if choice is False else {})
 
     def collect_inventory(include):
-        extra = {"include_pokemon": include, "diagnostics": diagnostics} if POKEMON else {}
+        extra = {"include_pokemon": include, "diagnostics": diagnostics} if POKEMON or REGIONAL else {}
         if "primary" in args.probes:
             extra["primary_url"] = args.probes["primary"]
         if excluded_sources:
@@ -2704,7 +2940,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         members, _, sources, degraded, _ = inputs
         with_pokemon = POKEMON and POKEMON["source"] in sources
         prepared = prepare_inventory(
-            enabled_airports(**({"inventory": True} if POKEMON else {})),
+            enabled_airports(**({"inventory": True} if POKEMON or REGIONAL else {})),
             source_fields_degraded=field_fallbacks, retained_sources=degraded,
             field_digests=field_digests,
             **({"stop_requested": stop_requested} if stop_requested else {}),
@@ -2763,6 +2999,13 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         previous = {}
     explicit = explicit_paths(proxies)
     paths = {name: value[1] for name, value in explicit.items()}
+    if REGIONAL:
+        # The stable number can survive a replacement. Never reuse its old runtime name for another path.
+        numbers = registry.setdefault("runtime", {})
+        for identity in sorted(set(paths.values())):
+            numbers.setdefault(identity, len(numbers) + 1)
+        if set(numbers.values()) != set(range(1, len(numbers) + 1)):
+            raise RuntimeError("Invalid regional runtime numbering")
     binding = stability_binding(paths, sources, args.probes)
     if not uncommitted or preparation.get("input") != binding:
         preparation = {"version": 1, "policy": policy_version, "input": binding,
@@ -2772,7 +3015,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
             if not with_pokemon:
                 preparation["optional_source"] = diagnostics.get("optional_source", "unconfirmed_source_or_census")
     rounds = preparation["rounds"]
-    if POKEMON and policy and "chatgpt_baseline" not in preparation:
+    if (POKEMON or REGIONAL) and policy and "chatgpt_baseline" not in preparation:
         old_url, old_members = confirmed_chatgpt(previous_release, epoch_ms())
         preparation["chatgpt_baseline"] = {"release": snapshot_stamp(previous_release),
                                           "url": old_url, "members": old_members}
@@ -2782,7 +3025,23 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         raise StabilityPending(rounds[-1]["finished"] + STABILITY_GAP)
     if len(rounds) < 3:
         speed_filter = ({"throughput_names": {n for n, (path, _) in explicit.items() if not pokemon_path(path)}}
-                        if POKEMON else {})
+                        if POKEMON or REGIONAL else {})
+        if REGIONAL:
+            speed_filter["client_target"] = args.probes["primary"]
+            if len(rounds) == 2 and policy and not any(row["outage"] for row in rounds):
+                prior = [set(item["identity"] for item in row["records"] if item["result"] == "success")
+                         for row in rounds]
+                ready = native_ai_observations(proxies, aliases, members, datetime.now(UTC),
+                                               batch=batch_receipt, prospective=True)
+                eligible = {country: sorted({item.identity for item in ready
+                                             if item.exit_country == country and item.identity in prior[0] & prior[1]
+                                             and withdrawals["paths"].get(item.identity, {}).get("state") != "withdrawn"})
+                            for country in REGIONAL_POOLS}
+                until = min(rounds[0]["round"] + 12 * HOUR, *(
+                    int((native_time(row["at"]) + NATIVE_MAX_AGE).timestamp() * 1000) for row in sources.values()))
+                if scheduled_slot is not None:
+                    until = min(until, int(scheduled_slot.timestamp() * 1000) + 6 * HOUR)
+                speed_filter["chatgpt_retry"] = eligible, until
         if POKEMON and len(rounds) == 2 and all(not row["outage"] for row in rounds):
             passes = [{item["identity"] for item in row["records"] if item["result"] == "success"}
                       for row in rounds]
@@ -2908,6 +3167,12 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         extra = {"primary_health_url": args.probes["primary"]} if "primary" in args.probes else {}
         if withdrawals is not None:
             extra["withdrawals"] = withdrawals["paths"]
+        if REGIONAL:
+            extra.update(rates=pokemon_rates(aliases), runtime={n: numbers[path] for n, path in paths.items()})
+            if args.probes["primary"] not in round_record.get("client_health_controls", ()):
+                url, retained = confirmed_chatgpt(previous_release, epoch_ms())
+                extra["retain_chatgpt"] = retained if url == args.probes["primary"] else {}
+                diagnostics["chatgpt_probe"] = "retained"
         if POKEMON:
             previous_order = previous_release.get("chatgpt_order", {})
             previously_ranked = {identity for sequence in previous_order.values() for identity in sequence}
@@ -2973,7 +3238,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
         "entry_ipv4_policy": 1,
-        "native_unlock_task": (batch_receipt[SOURCES[0]] if POKEMON else batch_receipt)[0],
+        "native_unlock_task": None if REGIONAL else (batch_receipt[SOURCES[0]] if POKEMON else batch_receipt)[0],
         "sources": sources, "source_revision": source_revision,
         "degraded_sources": fallbacks, "verified_sources": verified_sources, "source_fields": field_digests,
         "diagnostics": diagnostics,
@@ -2989,6 +3254,9 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         candidate["excluded_sources"] = sorted(excluded_sources)
     if withdrawals is not None:
         candidate["chatgpt_withdrawals"] = withdrawals["revision"]
+    if REGIONAL:
+        candidate.update(chatgpt_policy="regional", chatgpt_health_url=args.probes["primary"],
+                         chatgpt_baseline_round=previous_release.get("round"))
     if POKEMON:
         candidate.update(pokemon_integration=True, pokemon_present=with_pokemon, chatgpt_policy=CHATGPT_POLICY,
                          chatgpt_rejoined=rejoined,
@@ -3257,7 +3525,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             if not read_subscription(inventory_name, inventory_name + ".yaml",
                                      enabled_airports(inventory=True), private=True, phase=phase):
                 raise RuntimeError("Restricted inventory binding changed after preview")
-        if "chatgpt_ranking" in candidate:
+        if REGIONAL or "chatgpt_ranking" in candidate:
             verify_ranking(candidate, args, rebuild=True, recover=recover and not refresh)
         if candidate["degraded_sources"]:
             previous = json.loads((HOME / "guarded-release.json").read_bytes())
@@ -3357,6 +3625,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
             release_record["chatgpt_withdrawals"] = candidate["chatgpt_withdrawals"]
         if "diagnostics" in candidate:
             release_record["diagnostics"] = candidate["diagnostics"]
+        if REGIONAL:
+            release_record.update(chatgpt_policy=candidate["chatgpt_policy"],
+                                  chatgpt_health_url=candidate["chatgpt_health_url"])
         if POKEMON:
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",

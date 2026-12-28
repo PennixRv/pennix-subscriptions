@@ -535,12 +535,22 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
                 continue
             exit_evidence = exits[identity]
             checks = exit_evidence.exit_checks or {}
-            country = "US" if source == "D" else "SG"
+            regional = source in {"SG", "US"}
+            country = source if regional else "US" if source == "D" else "SG"
             if exit_evidence.result == "failed" or exit_evidence.exit_country not in (None, country):
                 continue
-            if source == "D" and set(endpoints[identity]["states"].values()) != {"success"}:
+            if (regional or source == "D") and set(endpoints[identity]["states"].values()) != {"success"}:
                 continue
             head = endpoints[identity]["client_checks"].get(common, ("unknown", None))[0]
+            if regional:
+                if (head == "timeout" and exit_evidence.result == "success"
+                        and checks == {"trace": country, "json": country}):
+                    eligible.append((identity, "head"))
+                elif (head == "success" and exit_evidence.result == "unknown"
+                      and "http_429" in checks.values() and set(checks.values()) <= {country, "http_429"}):
+                    eligible.append((identity, "exit"))
+                seen.add(identity)
+                continue
             if (exit_evidence.result == "success" and head != "success"
                     and (source != "L" or checks == {"trace": "SG", "json": "SG"})):
                 eligible.append((identity, "head"))

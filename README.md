@@ -20,6 +20,29 @@ python3 smoke_compose.py
 - `PUBLISHER_STATE` 必须接续在用编号、分享登记与锁。发布器得以写入自身状态和私有校验暂存区，规则、数据库、模板、配置和密钥只读。不要增加 Docker socket 或为了规避 SQLite WAL 不可读而将数据库改为可写。故障时保留状态以便核对，禁止把暂存区或节点配置上传为 CI 工件。
 - `PUBLISH_SCHEDULE_ENABLED=0` 为默认。旧发布任务停止、原生分享回读且隔离演练通过后，才启用自动调度。`PUBLISH_SCHEDULE_MODE=legacy` 按上海时间每小时 `05`、`35` 分运行；`guarded` 在 `00:05`、`06:05`、`12:05`、`18:05` 开始等待本时段的原生检测。`native_unlock_job` 指向两个必需来源更新后的定时普查；Pokemon 使用单独的任务。等待完成回执时每 5 分钟检查一次；其他失败或源降级按 30 分钟间隔重试。只有 Pokemon 缺席而两必需来源合规发布时，当槽记为两源成功，不为补齐第三源重跑。待结事务存在时停止调度写入。两种模式都不补跑积压时段，也不会相互回退。手动运行和调度使用同一 `.publish.lock`。
 
+### 地域模式
+
+新部署可显式选择 `version: 3`、`policy_mode: "regional"`。接续旧部署时，先按原配置和原镜像结清事务，保留编号、撤出记录及分享身份。用以下片段替换来源声明，移除 `roles`、`pokemon` 和 `native_unlock_job`。启用三端 `guard_downloads` 和 `guarded` 调度，保留原有 `probes.health`、`exit`、`primary`，增加 `probes.chatgpt`：`primary` 和 `common` 与主探测地址相同，`backup` 为独立 HTTPS 地址。
+
+```json
+{
+  "version": 3,
+  "policy_mode": "regional",
+  "sources": [
+    {"id": "first", "name": "First", "source": "native-one", "job": "Ordinary census",
+     "enabled": true, "required": true, "purposes": ["ordinary"]},
+    {"id": "extra", "name": "Extra", "source": "native-two", "job": "Dedicated census",
+     "enabled": true, "required": false, "purposes": ["chatgpt"], "multiplier_limit": 5}
+  ]
+}
+```
+
+`id` 是稳定身份，`name` 是显示名。至少启用一个普通来源，普通组以配置顺序回退。所有启用来源默认参加 ChatGPT；普通来源可声明 `chatgpt: false` 排除。专用来源必须配置相对倍率上限，只进入 ChatGPT，不参与普通组、手选、下载或拨号前置。按原名逐项解析倍率，无标记按 1×，冲突、未知和越界不入池。上限内不按倍率排序。先通过 SublinkPro 设置和核对任务与分享：正式分享只绑定启用的普通来源，受限 inventory 绑定全部启用来源。每个任务须覆盖其完整机场集合，各任务同一六小时周期内完成且不重叠。首次接入须完整核验；已接入的可选来源缺席时不借用旧资格。替换来源要有新原生提交。
+
+同窗 OpenAI `available`、单跳原生绑定、IPv4、三轮健康、两路 GET、独立双站同国及主点 HEAD 是准入条件。普通路径允许同国异 IP，专用路径还须落地 IP 一致。新加坡原生延迟严格低于 500 ms，美国严格低于 1500 ms，均须为正数。`ChatGPT` 先选 `ChatGPT SG`，再选 `ChatGPT US`；各层使用客户端 `url-test`，不读取旧排名。主点对照失败时仅裁剪已确认成员，不延长旧期限。节点运行名附加与完整拨号链绑定的编号，避免原编号复用后仍命中旧对象。
+
+普通根仍有完整路径时，ChatGPT 双空发布 `REJECT`；普通全空时拒发，不能保证客户端即时获知撤出。恢复后的首轮须排除已知撤出。保留私有状态，切换前验证新读者能读旧供件；确认新态后不直接恢复不能理解新态的旧写者。
+
 ### 来源列表兼容模式
 
 旧 `sources: {"D": "...", "L": "..."}` 和可选 `pokemon` 配置保持原使用条件。需要替换供应商或增删普通来源时，使用 `version: 2`、`policy_mode: "compatibility"`、来源列表和角色引用；这一路径要求三端守卫，不改变旧入口的前置条件。以下片段替换旧 `sources`，其余字段沿现有私有配置：

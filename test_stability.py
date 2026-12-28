@@ -39,7 +39,7 @@ class StabilityTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             publisher, HOME=self.home, SPOOL=self.home,
             ROOT_DNS={kind: {} for kind in publisher.DOWNLOAD_PROFILES}, PC_TUN_MTU=None,
-            enabled_airports=lambda: (), epoch_ms=lambda: self.clock,
+            enabled_airports=lambda **kw: (), epoch_ms=lambda: self.clock,
             guarded_inputs=lambda *a, **kw: (
                 self.members, ("task",), self.sources, [], "same-invocation-revision"),
             prepare_inventory=lambda *a, **kw: (
@@ -63,6 +63,24 @@ class StabilityTest(unittest.TestCase):
                 publisher.build_preview(self.args, **kwargs)
             self.clock += STABILITY_GAP
         return publisher.build_preview(self.args, **kwargs)
+
+    def test_regional_rebuild_cannot_skip_verification_without_a_ranking(self):
+        model = [{"id": "first", "prefix": "first", "name": "First", "source": "one",
+                  "purposes": ["ordinary"], "required": True, "enabled": True, "chatgpt": True}]
+        self.nodes = [self.nodes[0] | {"name": "first|SG|1"}]
+        self.paths = {name: path[1] for name, path in explicit_paths(self.nodes).items()}
+        self.sources = {"one": {"input": "one", "census": {"task": "first"}}}
+        self.args.probes["primary"] = self.urls[0]
+        self.enterContext(patch.multiple(publisher, REGIONAL=True, SOURCE_MODEL=model, SOURCES=("one",),
+                                         SOURCE_LABELS={"first": "First"}))
+        publisher.change_withdrawals("init")
+        candidate = self.prepare()
+        self.assertNotIn("chatgpt_ranking", candidate)
+        publisher.verify_ranking(candidate, self.args, rebuild=True)
+        self.assertEqual(self.collect.call_count, 3)
+        candidate["registry"]["runtime"].clear()
+        with self.assertRaisesRegex(RuntimeError, "differs from the frozen candidate"):
+            publisher.verify_ranking(candidate, self.args, rebuild=True)
 
     def test_primary_migration_preserves_ordinary_throughput_rotation(self):
         identity = next(iter(self.paths.values()))

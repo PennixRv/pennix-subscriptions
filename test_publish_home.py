@@ -889,6 +889,36 @@ class ProfileTest(unittest.TestCase):
                 db.commit()
                 before = dasho_proof()
                 self.assertTrue(before[-1])
+                model = [{"source": name, "job": job, "prefix": prefix, "required": True, "enabled": True}
+                         for name, job, prefix in zip(sources, ("job", "second"), ("first", "second"))]
+                with patch.multiple(publisher, REGIONAL=True, POKEMON=None, SOURCE_MODEL=model):
+                    later = unlock_at + timedelta(minutes=5)
+                    task("r2", "second", "speed_test", "completed", later,
+                         result=json.dumps(json.loads(result) | {"total": 1}))
+                    db.execute("UPDATE tasks SET total=1 WHERE id='r2'")
+                    db.execute("UPDATE tasks SET total=2,result=? WHERE id='r1'",
+                               (json.dumps(json.loads(result) | {"total": 2}),))
+                    db.execute("UPDATE node_check_jobs SET airport_ids='[1]'")
+                    db.execute("INSERT INTO node_check_jobs VALUES(2,'second',1,1,'filtered','[2]','[]','[]',0,?)",
+                               (later.isoformat(),))
+                    db.execute("UPDATE nodes SET latency_check_at=?,unlock_check_at=? WHERE source_id=2",
+                               (later.isoformat(), later.isoformat()))
+                    db.commit()
+                    _, batches, regional_proof, _, _ = publisher.guarded_inputs(None, "fixture", primary_url="latency")
+                    self.assertEqual([batches[s][0] for s in sources], ["r1", "r2"])
+                    self.assertEqual(regional_proof[sources[1]]["census"]["task"], "r2")
+                    db.execute("UPDATE node_check_jobs SET airport_ids='[1,2]' WHERE id=2")
+                    db.commit()
+                    with self.assertRaisesRegex(publisher.NativeUnlockPending, "scope or settings"):
+                        publisher.guarded_inputs(None, "fixture", primary_url="latency")
+                    db.execute("DELETE FROM tasks WHERE id='r2'")
+                    db.execute("DELETE FROM node_check_jobs WHERE id=2")
+                    db.execute("UPDATE node_check_jobs SET airport_ids='[1,2]'")
+                    db.execute("UPDATE tasks SET total=3,result=? WHERE id='r1'",
+                               (json.dumps(json.loads(result) | {"total": 3}),))
+                    db.execute("UPDATE nodes SET latency_check_at=?,unlock_check_at=? WHERE source_id=2",
+                               (unlock_at.isoformat(), unlock_at.isoformat()))
+                    db.commit()
                 for sql in ("delay_time=999", "unlock_summary='changed'"):
                     db.execute(f"UPDATE nodes SET {sql} WHERE id=1")
                     db.commit()
