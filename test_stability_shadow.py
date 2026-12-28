@@ -34,7 +34,9 @@ class ShadowStateTest(unittest.TestCase):
         self.assertEqual(status, "recorded")
         self.assertEqual(history, [dict(zip(self.ids, ("pass", "fail", "unknown", "unknown"), strict=True))])
         saved = self.path.read_bytes()
-        self.assertEqual(self.record(controlled=False)[1:], ("already_recorded", history))
+        self.assertEqual(self.record()[1:], ("already_recorded", history))
+        with self.assertRaisesRegex(ValueError, "incomparable_round_group"):
+            self.record(controlled=False)
         self.assertEqual(self.path.read_bytes(), saved)
         with self.assertRaisesRegex(ValueError, "incomparable_policy"):
             self.record(policy=self.other)

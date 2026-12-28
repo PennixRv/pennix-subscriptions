@@ -66,7 +66,8 @@ jobs:
             docker push --platform linux/amd64 "$image"
             manifest=$(docker buildx imagetools inspect --raw "$image")
           }
-          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
           digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
+          manifest=$(docker buildx imagetools inspect --raw "${image%:*}@$digest")
+          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
           printf 'Commit: `%s`\n\nImage: `%s@%s`\n\nPlatform: `linux/amd64`\n\nTested config: `%s`\n' \
             "$GITHUB_SHA" "${image%:*}" "$digest" "$tested" >> "$GITHUB_STEP_SUMMARY"

@@ -19,7 +19,7 @@ import yaml
 
 from publisher import (DOWNLOAD_ADMISSION, DOWNLOAD_DYNAMIC, DOWNLOAD_FENCE, DOWNLOAD_MAX_ADMISSION,
                        DOWNLOAD_MAX_BODY, DOWNLOAD_PROFILES, DOWNLOAD_PROOF_HEADER, UPDATE_HOURS, digest_text, epoch_ms,
-                       explicit_paths, guarded_at, parse_guarded_payload, snapshot_stamp)
+                       explicit_paths, guarded_at, ordinary_until, parse_guarded_payload, snapshot_stamp)
 
 HOME = Path("/publisher-state")
 PORT = 8080
@@ -105,7 +105,7 @@ def projection(profile, stamp):
     if profile["stamp"] != snapshot_stamp(wire):
         raise Unavailable
     expected = guarded_at({}, wire, stamp)
-    if not expected["proxies"]:
+    if not expected["proxies"] or ordinary_until({}, wire) <= stamp:
         raise Unavailable
     return expected
 
@@ -239,8 +239,7 @@ def remaining_window(home, identities, now, lead):
         wire = profile["wire"]
         if profile["stamp"] != snapshot_stamp(wire):
             raise Unavailable
-        paths = explicit_paths(wire[0])
-        stop.append(max(min(wire[2][hop["name"]] for hop in path) for path, _ in paths.values()))
+        stop.append(ordinary_until({}, wire))
     remaining = min(stop) - now
     pending = (home / "pending-release.json").exists()
     if remaining <= 0:
@@ -296,14 +295,20 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.respond(400, {}, b"")
             return
+        observed = []
         try:
             proofs = self.headers.get_all(DOWNLOAD_PROOF_HEADER, [])
             if len(proofs) > 1:
                 raise Unavailable
-            self.respond(*download(HOME, self.server.identities, self.command, self.path, headers,
-                                   proof=proofs[0] if proofs else None,
-                                   observe_delivery=self.server.delivery.observe))
+            result = download(HOME, self.server.identities, self.command, self.path, headers,
+                              proof=proofs[0] if proofs else None,
+                              observe_delivery=lambda *args: observed.append(args))
+            sent = self.respond(*result)
+            for identity, generation, started, validated in observed:
+                self.server.delivery.observe(identity, generation, started, validated and sent)
         except NON_DELIVERY:
+            for identity, generation, started, _ in observed:
+                self.server.delivery.observe(identity, generation, started, False)
             self.respond(503, {}, b"")
 
     do_HEAD = do_GET
@@ -321,8 +326,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD" and body:
                 self.wfile.write(body)
+                self.wfile.flush()
+            return True
         except OSError:
-            pass
+            return False
 
     def log_message(self, *args):
         pass

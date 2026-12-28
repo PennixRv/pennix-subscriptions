@@ -1,6 +1,7 @@
 """Bounded path observations and reproducible ChatGPT ordering decisions."""
 
 import json
+from hashlib import sha256
 import re
 from math import isfinite
 from statistics import median
@@ -77,7 +78,8 @@ def read_slots(path):
         raise ValueError("invalid_state")
     prior = 0
     for row in document["slots"]:
-        if (not isinstance(row, dict) or set(row) != {"slot_ms", "probe_policy", "results"}
+        if (not isinstance(row, dict) or set(row) - {"round_group"} != {"slot_ms", "probe_policy", "results"}
+                or ("round_group" in row and not PATH_ID.fullmatch(row["round_group"]))
                 or type(row["slot_ms"]) is not int or row["slot_ms"] <= prior
                 or not isinstance(row["probe_policy"], str) or not POLICY_ID.fullmatch(row["probe_policy"])
                 or not isinstance(row["results"], dict)
@@ -134,11 +136,13 @@ def record_slot(path, slot, rounds, paths, policy, health_urls):
     if existing is not None:
         if existing["probe_policy"] != policy:
             raise ValueError("incomparable_policy")
+        if existing.get("round_group") != round_group(rounds):
+            raise ValueError("incomparable_round_group")
         status = "already_recorded"
     else:
         if slots and slots[-1]["slot_ms"] > slot_ms:
             raise ValueError("incomparable_slot")
-        slots = [*slots, {"slot_ms": slot_ms, "probe_policy": policy,
+        slots = [*slots, {"slot_ms": slot_ms, "probe_policy": policy, "round_group": round_group(rounds),
                           "results": path_results(rounds, paths, health_urls)}]
         slots = [row for row in slots if slot_ms - WINDOW <= row["slot_ms"]][-MAX_SLOTS:]
         document = {"version": 1, "slots": slots}
@@ -149,6 +153,10 @@ def record_slot(path, slot, rounds, paths, policy, health_urls):
     history = [row["results"] for row in slots
                if slot_ms - WINDOW <= row["slot_ms"] <= slot_ms and row["probe_policy"] == policy]
     return slot_ms, status, history
+
+
+def round_group(rounds):
+    return sha256(json.dumps(rounds, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def read_performance(path):
@@ -170,7 +178,8 @@ def read_performance(path):
         raise ValueError("invalid_performance_state")
     prior = 0
     for row in document["slots"]:
-        if (not isinstance(row, dict) or set(row) != {"slot_ms", "probe_policy", "milliseconds"}
+        if (not isinstance(row, dict) or set(row) - {"round_group"} != {"slot_ms", "probe_policy", "milliseconds"}
+                or ("round_group" in row and not PATH_ID.fullmatch(row["round_group"]))
                 or type(row["slot_ms"]) is not int or row["slot_ms"] <= prior
                 or not isinstance(row["probe_policy"], str) or not POLICY_ID.fullmatch(row["probe_policy"])
                 or not isinstance(row["milliseconds"], dict) or len(row["milliseconds"]) > MAX_PATHS
@@ -188,6 +197,8 @@ def record_performance(path, slot_ms, rounds, policy, target):
     if existing is not None:
         if existing["probe_policy"] != policy:
             raise ValueError("incomparable_policy")
+        if existing.get("round_group") != round_group(rounds):
+            raise ValueError("incomparable_round_group")
         return "already_recorded"
     if (type(slot_ms) is not int or slot_ms <= 0 or len(rounds) != 3
             or (slots and slots[-1]["slot_ms"] > slot_ms)
@@ -207,7 +218,7 @@ def record_performance(path, slot_ms, rounds, policy, target):
             if all(status == "success" and type(seconds) in (int, float)
                    and isfinite(seconds) and 0 < seconds < 5 for status, seconds in samples):
                 milliseconds[identity] = median(seconds * 1000 for _, seconds in samples)
-    slots = [row for row in [*slots, {"slot_ms": slot_ms, "probe_policy": policy,
+    slots = [row for row in [*slots, {"slot_ms": slot_ms, "probe_policy": policy, "round_group": round_group(rounds),
                                      "milliseconds": milliseconds}]
              if slot_ms - WINDOW <= row["slot_ms"]][-MAX_SLOTS:]
     document = {"version": 1, "slots": slots}

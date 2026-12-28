@@ -1,6 +1,6 @@
 import json
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -153,7 +153,8 @@ class PerformanceTest(unittest.TestCase):
             saved = path.read_bytes()
             self.assertEqual(shadow.read_performance(path)[0]["milliseconds"], {self.ids[0]: 400})
             rounds[0]["primary"]["samples"][self.ids[0]] = ("success", 5.5)
-            self.assertEqual(shadow.record_performance(path, start, rounds, policy, url), "already_recorded")
+            with self.assertRaisesRegex(ValueError, "incomparable_round_group"):
+                shadow.record_performance(path, start, rounds, policy, url)
             self.assertEqual(path.read_bytes(), saved)
             for contents in ('{"version":2,"slots":[]}', '{"version":1,"version":1,"slots":[]}',
                              '{"version":1,"slots":[{"slot_ms":1}]}'):
@@ -183,6 +184,27 @@ class PerformanceTest(unittest.TestCase):
 
 
 class PrimaryProbeTest(unittest.TestCase):
+    def test_cleanup_failure_does_not_erase_the_first_head_attempt_count(self):
+        settings = {"health": ["https://a.test/", "https://b.test/"], "timeout": 6,
+                    "primary": "https://primary.test/", "concurrency": 1}
+
+        @contextmanager
+        def tunnel(config):
+            yield 8111
+            raise OSError("synthetic cleanup failure")
+
+        with (patch.object(probe, "controlled_targets", return_value=settings["health"]),
+              patch.object(probe, "client_health_passes", return_value=True),
+              patch.object(probe, "core_tunnel", side_effect=tunnel),
+              patch.object(probe, "health_probe", return_value=(
+                  "success", (settings["health"][0], .2), dict.fromkeys(settings["health"], "success"))),
+              patch.object(probe, "client_health", return_value=("success", .1))):
+            record = probe.collect_round([NODE], settings, {})
+        self.assertEqual(record["primary"]["path_requests"], 1)
+        self.assertEqual(record["primary"]["returned_path_checks"], 0)
+        self.assertEqual(record["primary"]["unique_paths"], 1)
+        self.assertTrue(all(sample == ["unknown", None] for sample in record["primary"]["samples"].values()))
+
     def test_duplicate_native_alias_diagnostics_follow_the_selected_observation(self):
         now = datetime.now(UTC)
         stamp = now - timedelta(minutes=2)

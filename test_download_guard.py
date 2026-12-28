@@ -15,6 +15,31 @@ from state import write_state
 
 
 class DownloadGuardTest(unittest.TestCase):
+    def test_dedicated_only_survival_is_not_an_ordinary_lease(self):
+        now = 1_000
+        nodes = [{"name": "normal", "type": "ss", "server": "192.0.2.1", "port": 443},
+                 {"name": "dedicated", "type": "ss", "server": "192.0.2.2", "port": 443}]
+        groups = [{"name": publisher.DEFAULT, "type": "select", "proxies": ["normal"]},
+                  {"name": publisher.CHATGPT, "type": "select", "proxies": ["dedicated"]}]
+        raw = {"proxies": nodes, "proxy-groups": groups, "rules": [f"MATCH,{publisher.DEFAULT}"]}
+        wire = [nodes, groups, {"normal": now - 1, "dedicated": now + 99_000}, {}]
+        self.assertEqual(publisher.ordinary_until(raw, wire), now - 1)
+        profile = {"wire": wire, "stamp": publisher.snapshot_stamp(wire)}
+        with self.assertRaises(guard.Unavailable):
+            guard.projection(profile, now)
+        wire[2].update(normal=now + 10_000, dedicated=now - 1)
+        self.assertEqual(publisher.ordinary_until(raw, wire), now + 10_000)
+        profile.update(stamp=publisher.snapshot_stamp(wire))
+        self.assertEqual(len(guard.projection(profile, now)["proxies"]), 1)
+
+    def test_failed_socket_write_does_not_report_sent_delivery(self):
+        handler = object.__new__(guard.Handler)
+        handler.command = "GET"
+        handler.wfile = SimpleNamespace(write=lambda body: (_ for _ in ()).throw(BrokenPipeError()))
+        with (patch.object(handler, "send_response"), patch.object(handler, "send_header"),
+              patch.object(handler, "end_headers")):
+            self.assertFalse(handler.respond(200, {}, b"fixture"))
+
     tokens = {kind: digit * 32 for kind, digit in zip(publisher.DOWNLOAD_PROFILES, "abc")}
     identities = frozenset(publisher.digest_text(token) for token in tokens.values())
     uri = f"/c/?client=mihomo&token={tokens['openclash']}"

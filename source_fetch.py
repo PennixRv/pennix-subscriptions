@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from os import dup
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -18,7 +18,10 @@ MAX_SOURCE_BYTES = 10 * 1024 * 1024
 def resolve(host, port, family, deadline):
     """Bound system resolution without leaving an uncancellable resolver thread."""
     with suppress(socket.gaierror):
-        return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+        result = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+        if monotonic() >= deadline:
+            raise TimeoutError("Address resolution deadline")
+        return result
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise TimeoutError("Address resolution deadline")
@@ -39,14 +42,18 @@ except socket.gaierror as error:
     except subprocess.CalledProcessError:
         raise OSError("Address resolution worker failed") from None
     errno, addresses = json.loads(result.stdout)
+    if monotonic() >= deadline:
+        raise TimeoutError("Address resolution deadline")
     if errno is not None:
         raise socket.gaierror(errno, "Address resolution failed")
     return addresses
 
 
 @contextmanager
-def interrupt_at(transport, deadline, expired):
+def interrupt_at(transport, deadline, expired, *, stop_requested=None, cancelled=None):
     fired = Event()
+    stopped = Event()
+    done = Event()
 
     def interrupt():
         fired.set()
@@ -56,32 +63,52 @@ def interrupt_at(transport, deadline, expired):
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise expired()
-    timer = Timer(remaining, interrupt)
+    def watch():
+        while not done.wait(min(0.1, max(0, deadline - monotonic()))):
+            if stop_requested():
+                stopped.set()
+                interrupt()
+                return
+            if monotonic() >= deadline:
+                interrupt()
+                return
+
+    timer = Thread(target=watch) if stop_requested else Timer(remaining, interrupt)
     timer.daemon = True
     timer.start()
     try:
         try:
             yield
         except (OSError, http.client.HTTPException) as exc:
+            if stopped.is_set():
+                raise cancelled() from exc
             if fired.is_set():
                 raise expired() from exc
             raise
     finally:
-        timer.cancel()
+        done.set()
+        if not stop_requested:
+            timer.cancel()
         timer.join()
-    if fired.is_set():
+    if stopped.is_set() or (stop_requested and stop_requested()):
+        raise cancelled()
+    if fired.is_set() or monotonic() >= deadline:
         raise expired()
 
 
-def bound_connection(connection, stack, deadline, expired=TimeoutError):
+def bound_connection(connection, stack, deadline, expired=TimeoutError, *, stop_requested=None, cancelled=None):
     """Start the socket deadline before CONNECT and TLS, keeping the hostname for TLS."""
     def connect(address, timeout, source_address):
+        if stop_requested and stop_requested():
+            raise cancelled()
         try:
             addresses = resolve(*address, socket.AF_UNSPEC, deadline)
         except TimeoutError as exc:
             raise expired() from exc
         last = OSError("No usable address")
         for family, kind, protocol, _, target in addresses:
+            if stop_requested and stop_requested():
+                raise cancelled()
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise expired() from last
@@ -91,13 +118,17 @@ def bound_connection(connection, stack, deadline, expired=TimeoutError):
                 if source_address:
                     transport.bind(source_address)
                 transport.connect(tuple(target))
+                if stop_requested and stop_requested():
+                    transport.close()
+                    raise cancelled()
             except OSError as exc:
                 transport.close()
                 last = exc
                 continue
             try:
                 duplicate = stack.enter_context(socket.socket(fileno=dup(transport.fileno())))
-                stack.enter_context(interrupt_at(duplicate, deadline, expired))
+                stack.enter_context(interrupt_at(duplicate, deadline, expired,
+                                                stop_requested=stop_requested, cancelled=cancelled))
             except BaseException:
                 transport.close()
                 raise
@@ -177,7 +208,9 @@ def core_tunnel(config, provider_link=None):
                     core.wait()
 
 
-def download_source(url, user_agent, custom_headers, port=None):
+def download_source(url, user_agent, custom_headers, port=None, *, stop_requested=None, cancelled=None):
+    if stop_requested and stop_requested():
+        raise cancelled()
     target = urlsplit(url)
     if target.scheme != "https" or not target.hostname or target.username is not None or target.fragment:
         raise ValueError("Expected an HTTPS source URL without userinfo or fragment")
@@ -186,9 +219,13 @@ def download_source(url, user_agent, custom_headers, port=None):
                   else http.client.HTTPSConnection(target.hostname, target.port, timeout=20))
     with ExitStack() as stack:
         stack.callback(connection.close)
-        bound_connection(connection, stack, monotonic() + 20)
+        bound_connection(connection, stack, monotonic() + 20,
+                         stop_requested=stop_requested, cancelled=cancelled)
         if port is not None:
             connection.set_tunnel(target.hostname, target.port or 443)
+        connection.connect()
+        if stop_requested and stop_requested():
+            raise cancelled()
         connection.putrequest("GET", path, skip_host=True)
         connection.putheader("Host", target.netloc)
         connection.putheader("User-Agent", (user_agent or "").strip() or "clash.meta")

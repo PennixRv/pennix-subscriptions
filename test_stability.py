@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import publisher
+import schedule
 import stability_shadow
 from node_probe import explicit_paths
 from qualification import HOUR, STABILITY_GAP, Observation, stability_deadlines
@@ -39,7 +40,7 @@ class StabilityTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             publisher, HOME=self.home, SPOOL=self.home,
             ROOT_DNS={kind: {} for kind in publisher.DOWNLOAD_PROFILES}, PC_TUN_MTU=None,
-            enabled_airports=lambda: (), epoch_ms=lambda: self.clock,
+            enabled_airports=lambda **kw: (), epoch_ms=lambda: self.clock,
             guarded_inputs=lambda *a, **kw: (
                 self.members, ("task",), self.sources, [], "same-invocation-revision"),
             prepare_inventory=lambda *a, **kw: (
@@ -63,6 +64,78 @@ class StabilityTest(unittest.TestCase):
                 publisher.build_preview(self.args, **kwargs)
             self.clock += STABILITY_GAP
         return publisher.build_preview(self.args, **kwargs)
+
+    def test_regional_rebuild_cannot_skip_verification_without_a_ranking(self):
+        model = [{"id": "first", "prefix": "first", "name": "First", "source": "one",
+                  "purposes": ["ordinary"], "required": True, "enabled": True, "chatgpt": True}]
+        self.nodes = [self.nodes[0] | {"name": "first|SG|1"}]
+        self.paths = {name: path[1] for name, path in explicit_paths(self.nodes).items()}
+        self.sources = {"one": {"input": "one", "census": {"task": "first"}}}
+        self.args.probes["primary"] = self.urls[0]
+        self.enterContext(patch.multiple(publisher, REGIONAL=True, SOURCE_MODEL=model, SOURCES=("one",),
+                                         SOURCE_LABELS={"first": "First"}))
+        publisher.change_withdrawals("init")
+        slot = datetime(2026, 12, 28, 6, 5, tzinfo=UTC)
+        candidate = self.prepare(native_after=slot.replace(minute=0), scheduled_slot=slot)
+        self.assertNotIn("chatgpt_ranking", candidate)
+        publisher.verify_ranking(candidate, self.args, rebuild=True)
+        self.assertEqual(self.collect.call_count, 3)
+        wrong = deepcopy(candidate)
+        wrong["stability"]["slot"] = slot.isoformat()
+        with self.assertRaisesRegex(RuntimeError, "original complete preparation"):
+            publisher.verify_ranking(wrong, self.args, rebuild=True)
+        self.assertEqual(self.collect.call_count, 3)
+        candidate["registry"]["runtime"].clear()
+        with self.assertRaisesRegex(RuntimeError, "differs from the frozen candidate"):
+            publisher.verify_ranking(candidate, self.args, rebuild=True)
+
+    def test_regional_schedule_commits_once_after_three_rounds(self):
+        model = [{"id": "first", "prefix": "first", "name": "First", "source": "one",
+                  "purposes": ["ordinary"], "required": True, "enabled": True, "chatgpt": True}]
+        self.nodes = [self.nodes[0] | {"name": "first|SG|1"}]
+        self.paths = {name: path[1] for name, path in explicit_paths(self.nodes).items()}
+        self.sources = {"one": {"input": "one", "census": {"task": "first"}}}
+        self.args.probes["primary"] = self.urls[0]
+        self.args.guard_downloads = True
+        self.args.verify_origin = "https://fixture.test"
+        shares = {kind: {"url": f"/c/?token={token * 32}&client=mihomo"}
+                  for kind, token in zip(publisher.DOWNLOAD_PROFILES, "abc")}
+        script = "old"
+        def write_script(key, endpoint, body):
+            nonlocal script
+            script = body["content"]
+
+        (self.home / "guarded-release.json").write_text(json.dumps({"script": publisher.digest_text(script)}))
+        (self.home / "shares.json").write_text(json.dumps(shares))
+        for kind in shares:
+            (self.home / (publisher.PREFIX + kind + ".yaml")).write_text("{}")
+        rule_state = self.home / "rule-state"
+        (rule_state / "rules").mkdir(parents=True)
+        (rule_state / "current").symlink_to("rules")
+        (rule_state / ".publish.lock").touch()
+        self.enterContext(patch.multiple(
+            publisher, REGIONAL=True, SOURCE_MODEL=model, SOURCES=("one",), SOURCE_LABELS={"first": "First"},
+            RULES=rule_state, template_path=lambda name: self.home / name,
+            template=lambda key, name, content, exists: (self.home / name).write_text(content),
+            read_subscription=lambda name, *a, **kw: shares.get(name.removeprefix(publisher.PREFIX), True),
+            managed_script=lambda key: (1, script), api=write_script, verify_public_geo=lambda *a: None,
+            guarded_readback=lambda *a, **kw: b"fixture"))
+        publisher.change_withdrawals("init")
+        slot = datetime.fromtimestamp(self.clock / 1000, schedule.ZONE).replace(minute=5)
+        marker = self.home / ".guarded-scheduled-slot.json"
+        for expected in ("waiting_stability", "waiting_stability", "verified_sources", "verified_sources"):
+            now = datetime.fromtimestamp(self.clock / 1000, schedule.ZONE)
+            schedule.attempt(slot.isoformat(), self.home,
+                             lambda: schedule.publish_cycle(self.args, "key", True, slot=slot),
+                             guarded=True, now=now)
+            self.assertEqual(json.loads(marker.read_bytes())["status"], expected)
+            self.clock += STABILITY_GAP
+        self.assertEqual(self.collect.call_count, 3)
+        self.assertFalse((self.home / "pending-release.json").exists())
+        release = json.loads((self.home / "guarded-release.json").read_bytes())
+        admission = json.loads((self.home / publisher.DOWNLOAD_ADMISSION).read_bytes())
+        self.assertEqual(release["round"], admission["round"])
+        self.assertEqual(len(admission["profiles"]), 3)
 
     def test_primary_migration_preserves_ordinary_throughput_rotation(self):
         identity = next(iter(self.paths.values()))
@@ -141,6 +214,34 @@ class StabilityTest(unittest.TestCase):
                 self.assertEqual(len(current["rounds"]), expected_rounds)
                 self.assertEqual(current["pokemon"], count == 3)
                 self.assertEqual(current["input"] == initial["input"], count != 3)
+
+    def test_optional_field_outage_requires_matching_prior_integration(self):
+        for integrated in (False, True):
+            with self.subTest(integrated=integrated):
+                self.collect.reset_mock()
+                model = [{"id": str(index), "source": name, "prefix": prefix, "required": False}
+                         for index, (name, prefix) in enumerate(zip(publisher.SOURCES, ("D", "L")))]
+                with (
+                    patch.object(publisher, "SOURCE_MODEL", model),
+                    patch.object(publisher, "required_source", return_value=False),
+                    patch.object(publisher, "source_integrated", return_value=integrated),
+                    patch.object(publisher, "prepare_inventory", side_effect=[
+                        publisher.SourceFieldsUnavailable("extra"),
+                        ((self.nodes, {}, (), {}), {}, publisher.native_inventory(self.members)),
+                    ]) as inventory,
+                    patch.object(publisher, "guarded_inputs", return_value=(
+                        self.members, ("task",), self.sources, [], "same-invocation-revision")) as inputs,
+                ):
+                    error = publisher.StabilityPending if integrated else publisher.SourceFieldsUnavailable
+                    with self.assertRaises(error):
+                        publisher.build_preview(self.args)
+                    self.assertEqual(inventory.call_count, 2 if integrated else 1)
+                    if integrated:
+                        self.assertEqual(inputs.call_args.kwargs["excluded_sources"], {"extra"})
+                if integrated:
+                    self.collect.assert_called_once()
+                else:
+                    self.collect.assert_not_called()
 
     def test_native_latency_policy_change_invalidates_prepared_candidate_not_probe_history(self):
         with patch.object(publisher, "POKEMON", {"source": "optional"}):
@@ -365,6 +466,14 @@ class StabilityTest(unittest.TestCase):
                              dict.fromkeys(self.paths.values(), "pass"))
             self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
             self.assertEqual(file.read_bytes(), saved)
+            with (patch.object(stability_shadow, "record_slot",
+                               side_effect=ValueError("incomparable_round_group")),
+                  patch.object(stability_shadow, "record_performance") as performance,
+                  self.assertLogs(publisher.LOGGER, "WARNING") as warning):
+                self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
+            self.assertIn("incomparable_round_group", " ".join(warning.output))
+            self.assertEqual(file.read_bytes(), saved)
+            performance.assert_not_called()
             file.write_text('{"version":2,"slots":[]}')
             with self.assertLogs(publisher.LOGGER, "WARNING") as warning:
                 self.assertEqual(publisher.build_preview(self.args, scheduled_slot=slot), manual)
