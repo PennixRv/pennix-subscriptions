@@ -185,6 +185,27 @@ class SourceModelTest(unittest.TestCase):
             self.assertFalse(any(n.startswith("Reserve|") for g in groups.values()
                                  if g["name"] not in p.REGIONAL_POOLS.values() for n in g["proxies"]))
 
+        # Five healthy SG paths from one ordinary source must not be reduced to a quota.
+        for number in range(10, 14):
+            name = f"north|SG|{number}"
+            nodes.append(nodes[0] | {"name": name, "server": f"192.0.2.{number}"})
+            identity = explicit_paths([nodes[-1]])[name][1]
+            aliases[name], members[name] = name, members["plain"] | {"delay_time": 80}
+            state["ipv4_verified"][identity] = stamp
+            endpoints[identity] = deepcopy(endpoints[path])
+            exits[identity] = exits[path]
+            records.extend([Observation(identity, "health", stamp, stamp, "success"),
+                            Observation(identity, "exit", stamp, stamp, "success", "SG", exits[identity],
+                                        {"json": "SG"})])
+        state["records"] = list(map(asdict, records + p.native_ai_observations(
+            nodes, aliases, members, now, batch=dict.fromkeys(p.SOURCES, receipt), exits=exits)))
+        for raw, wire in render().values():
+            self.assertEqual(sum(n.startswith("North|") for n in wire[3]["ChatGPT SG"]), 5)
+        for raw, wire in render(withdrawals={path: {"state": "withdrawn"}}).values():
+            self.assertEqual(sum(n.startswith("North|") for n in wire[3]["ChatGPT SG"]), 4)
+        for raw, wire in render().values():
+            self.assertEqual(sum(n.startswith("North|") for n in wire[3]["ChatGPT SG"]), 5)
+
     def test_add_remove_and_replace_sources_reach_fetch_bindings_and_rendering(self):
         self.load()
         self.assertEqual(p.SOURCES, ("source-a", "source-b", "source-d"))

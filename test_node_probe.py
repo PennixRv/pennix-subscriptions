@@ -18,6 +18,7 @@ from node_probe import (
     ExitProbe,
     Throughput,
     collect_round,
+    epoch_ms,
     domain_entry,
     exit_probe,
     explicit_paths,
@@ -580,27 +581,43 @@ class ProbeTest(unittest.TestCase):
         settings = validate_settings({"primary": primary, "exit": {"json": geo},
                                       "timeout": 6, "concurrency": 1}, regional=True)
         identity = explicit_paths([NODE])["main"][1]
-        for status in (204, 403, 429):
+        for status in (204, 403, 429, "transport", "retry_head", "retry_exit"):
             calls = []
             def request(url, port, timeout, *, method="GET"):
                 calls.append((url, port, method))
+                if status == "transport":
+                    raise OSError("unavailable")
                 reply = Download(b'{"ip":"8.8.8.8","country_code":"SG","success":true}')
-                reply.status = status if url == primary else 200
+                reply.status = status if url == primary and isinstance(status, int) else 204 if url == primary else 200
+                if status == "retry_head" and len(calls) == 1:
+                    reply.status = 429
+                if status == "retry_exit" and len(calls) == 2:
+                    reply.status = 429
                 return nullcontext(reply)
+            prior = epoch_ms() - 1000
             with (patch("node_probe.core_tunnel", return_value=nullcontext(8111)),
                   patch("node_probe.response", side_effect=request)):
-                row = collect_round([NODE], settings, {}, chatgpt_retry=({"SG": [identity]}, 2**53))
+                row = collect_round([NODE], settings, {"ipv4_verified": {identity: prior}},
+                                    chatgpt_retry=({"SG": [identity]}, 2**53))
             expected = [(primary, 8111, "HEAD")]
-            if status == 204:
+            success = status in (204, "retry_head", "retry_exit")
+            if status in (429, "retry_head"):
+                expected.append((primary, 8111, "HEAD"))
+            if success:
                 expected.append((geo, 8111, "GET"))
                 self.assertEqual(row["records"][-1]["exit_checks"], {"json": "SG"})
-            elif status == 429:
-                expected.append((primary, 8111, "HEAD"))
+            if status == "retry_exit":
+                expected.append((geo, 8111, "GET"))
+            if status == "transport":
+                self.assertTrue(row["outage"])
+                self.assertEqual(row["ipv4_verified"][identity], prior)
             self.assertEqual(calls, expected)
-            self.assertEqual(row["records"][0]["result"], "success" if status == 204 else "unknown")
+            self.assertEqual(row["records"][0]["result"], "success" if success else "unknown")
             self.assertEqual(row["health_controls"], [])
             self.assertEqual(row["primary"]["samples"][identity][0],
-                             "success" if status == 204 else f"http_{status}")
+                             {204: "success", "retry_exit": "success", "transport": "transport_error",
+                              "retry_head": "http_429"}.get(status, f"http_{status}"))
+            self.assertEqual(set(row["primary"]["retries"]), {identity} if status == "retry_head" else set())
 
     def test_probe_configuration_demands_independent_health_hosts(self):
         with self.assertRaisesRegex(ValueError, "independent"):

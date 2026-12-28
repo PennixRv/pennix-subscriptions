@@ -1,6 +1,76 @@
 """Source roles and retry rules for pre-regional publications."""
 
 LABELS = {"D": "Dasho", "L": "Liangxin", "Pokemon": "Pokemon"}
+ORDER_KEY = "🤖 ChatGPT · Pokemon|SG"
+
+
+def pool_names(labels):
+    dedicated, secondary, primary = (f"ChatGPT {labels[k]}" for k in ("Pokemon", "L", "D"))
+    keys = {f"ChatGPT {labels[k]}": f"🤖 ChatGPT · {labels[k]}" for k in ("D", "L")}
+    return dedicated, secondary, primary, (dedicated, secondary), keys
+
+
+def pool_members(source, eligible, identities, paths, endpoints, exits, target, stable, head_ms, lifetime):
+    def allowed(name):
+        identity = identities[name]
+        if source == "L":
+            return stable is not None and identity in stable and len(paths[name][0]) == 1 and head_ms(name) is not None
+        row = endpoints.get(identity, {})
+        evidence = exits.get(identity)
+        return (evidence and evidence.result == "success" and evidence.exit_country == "US"
+                and len(row.get("states", {})) == 2 and set(row["states"].values()) == {"success"}
+                and target in row.get("client_ready", ()))
+
+    members = {name: expiry for name, expiry in eligible.items() if allowed(name)}
+    for name in members:
+        if first_exit := endpoints[identities[name]].get("first_exit"):
+            members[name] = min(members[name], first_exit["observed_at"] + lifetime)
+    return members
+
+
+def ordered_members(members, identities, paths, exits, endpoints, head_ms, rates, released, previous, role):
+    ranked = {identity: i for i, identity in enumerate(previous)}
+
+    def stable_key(name):
+        return (identities[name] in released, ranked.get(identities[name], len(ranked)),
+                int(name.rsplit("|", 1)[-1]), name)
+
+    if role == "dedicated":
+        return sorted(members, key=lambda name: (rates[name][0], stable_key(name)))
+    if role is None:
+        return sorted(members, key=stable_key)
+    ordered = sorted((name for name in members if identities[name] in ranked), key=stable_key)
+    remaining = set(members) - set(ordered)
+    entries, addresses = set(), set()
+
+    def route(name):
+        entry = paths[name][0][0]
+        return (entry["server"], entry["port"]), exits[identities[name]].exit_ip
+
+    def remember(name):
+        entry, address = route(name)
+        entries.add(entry)
+        if address:
+            addresses.add(address)
+
+    def rank(name):
+        entry, address = route(name)
+        endpoint = endpoints[identities[name]]
+        head = head_ms(name)
+        return (identities[name] in released,
+                (not address if role == "primary" else bool(endpoint.get("first_exit")))
+                or endpoint.get("client_retested", False),
+                -(int(entry not in entries) + int(bool(address) and address not in addresses)),
+                head if head is not None else float("inf"), stable_key(name))
+
+    for name in ordered:
+        remember(name)
+    while remaining:
+        name = min(remaining, key=rank)
+        ordered.append(name)
+        remaining.remove(name)
+        remember(name)
+    return ordered
 
 
 def native_region_limit(name, primary_limit):

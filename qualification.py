@@ -25,13 +25,18 @@ class Observation:
     latency_ms: float | None = None
 
 
+def successful_head(sample):
+    return (isinstance(sample, list) and len(sample) == 2 and sample[0] == "success"
+            and type(sample[1]) in (float, int) and 0 < sample[1] < 5)
+
+
 def stability_deadlines(rounds, now, health_urls, *, single=False):
     """Three complete, separated rounds; unknown or a failed round cannot be skipped."""
     if len(rounds) != 3:
         raise ValueError("Stability requires exactly three rounds")
     passed = []
     previous_end = None
-    for row in rounds:
+    for index, row in enumerate(rounds):
         start, end = row["round"], row["finished"]
         if (type(start) is not int or type(end) is not int or not 0 < start <= end <= now
                 or (previous_end is not None and start < previous_end + STABILITY_GAP)):
@@ -46,6 +51,22 @@ def stability_deadlines(rounds, now, health_urls, *, single=False):
                     or item.result not in {"success", "failed", "unknown"}):
                 raise ValueError("Conflicting or invalid stability observation")
             own[item.identity] = item
+        if single:
+            primary = row.get("primary", {})
+            samples = primary.get("samples", {})
+            retries = primary.get("retries", {})
+            if (primary.get("url") != health_urls[0] or primary.get("method") != "HEAD"
+                    or primary.get("timeout") != 5 or set(samples) != set(own)
+                    or (retries and index != 2) or not retries.keys() <= own.keys()):
+                raise ValueError("Invalid single-target HEAD evidence")
+            for identity, item in own.items():
+                sample = samples[identity]
+                if identity in retries:
+                    if not sample or sample[0] not in {"timeout", "http_429"} or not successful_head(retries[identity]):
+                        raise ValueError("Invalid single-target retry evidence")
+                    sample = retries[identity]
+                if successful_head(sample) != (item.result == "success"):
+                    raise ValueError("Single-target HEAD and health disagree")
         controls = (row.get("outage") is False and row.get("health_urls") == health_urls
                     and row.get("health_controls") == ([] if single else health_urls))
         passed.append({identity: item.observed_at + 12 * HOUR for identity, item in own.items()

@@ -55,7 +55,8 @@ class StabilityTest(unittest.TestCase):
         return {"round": self.clock, "outage": False, "entry_counts": {},
                 "health_urls": settings.get("health", [settings.get("primary")]),
                 "health_controls": settings.get("health", []),
-                **({"primary": {"url": settings["primary"], "method": "HEAD", "timeout": 5}}
+                **({"primary": {"url": settings["primary"], "method": "HEAD", "timeout": 5,
+                                "samples": dict.fromkeys(self.paths.values(), ["success", .2])}}
                    if "health" not in settings else {}),
                 "records": [asdict(Observation(identity, "health", self.clock, self.clock, "success"))
                             for identity in self.paths.values()],
@@ -140,6 +141,26 @@ class StabilityTest(unittest.TestCase):
         admission = json.loads((self.home / publisher.DOWNLOAD_ADMISSION).read_bytes())
         self.assertEqual(release["round"], admission["round"])
         self.assertEqual(len(admission["profiles"]), 3)
+        self.assertTrue(publisher.matches_regional_probes(release, self.args.probes))
+        self.assertFalse(publisher.matches_regional_probes(release, self.args.probes | {"health": self.urls}))
+        candidate = json.loads((self.home / "guarded-preview.json").read_bytes())
+        for sample in (None, ["http_403", .2], ["success", 5], ["timeout", None]):
+            broken = deepcopy(candidate)
+            samples = broken["stability"]["rounds"][0]["primary"]["samples"]
+            identity = next(iter(samples))
+            if sample is None:
+                del samples[identity]
+            else:
+                samples[identity] = sample
+            with self.assertRaises(ValueError):
+                publisher.verify_stability(broken, self.args)
+        proof = candidate["stability"]["rounds"][-1]["primary"]
+        proof["samples"][identity] = ["http_429", .1]
+        proof["retries"] = {identity: ["success", .2]}
+        publisher.verify_stability(candidate, self.args)
+        proof["samples"][identity] = ["http_403", .1]
+        with self.assertRaises(ValueError):
+            publisher.verify_stability(candidate, self.args)
 
     def test_primary_migration_preserves_ordinary_throughput_rotation(self):
         identity = next(iter(self.paths.values()))

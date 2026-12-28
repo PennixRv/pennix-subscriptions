@@ -536,6 +536,10 @@ def supplement_chatgpt(paths, settings, endpoints, observations, ready, seconds)
             if not policy:
                 if head in {"timeout", "http_429"}:
                     eligible.append((identity, "head"))
+                elif (head == "success" and identity in health and identity in exits
+                      and exits[identity].result == "unknown"
+                      and (exits[identity].exit_checks or {}).get("json") in {"timeout", "http_429"}):
+                    eligible.append((identity, "exit"))
                 seen.add(identity)
                 continue
             if identity not in health or identity not in exits:
@@ -778,6 +782,15 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
         if single or client_target in record["client_health_controls"]:
             supplement_chatgpt(paths, settings, endpoints, first, ready, (expires_at - epoch_ms()) / 1000)
     reachable = {item.identity for item in first if item.metric == "health" and item.result == "success"}
+    if single and not reachable:
+        first = [Observation(item.identity, "health", started, item.observed_at, "unknown")
+                 if item.metric == "health" and item.result == "failed" else item for item in first]
+        for row in endpoints.values():
+            row["states"][client_target] = "unknown"
+    if single:
+        record["primary"]["retries"] = {
+            identity: list(row["client_checks"][client_target]) for identity, row in endpoints.items()
+            if row.get("client_retested")}
     for item in first:
         if item.metric == "health" and item.result == "success":
             verified[item.identity] = item.observed_at
