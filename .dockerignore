@@ -8,6 +8,7 @@
 !source_fetch.py
 !state.py
 !stability_shadow.py
+!stable_order.py
 !legacy_policy.py
 !validation.py
 !home-managed.js

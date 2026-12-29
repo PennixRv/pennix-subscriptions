@@ -123,6 +123,24 @@ class SourceModelTest(unittest.TestCase):
         def render(**options):
             return p.guarded_pair(bundle, nodes, state, "home.test", "https://geo.test", stamp,
                                   primary_health_url=args.probes["primary"], rates=rates, **options)
+        self.config["chatgpt_ordering"] = "stable-v1"
+        self.load()
+        rounds = [{"round": stamp - 900_000 + i * 300_001, "finished": stamp - 899_000 + i * 300_001,
+                   "primary": {"samples": {key: ["success", .2] for key in exits}}} for i in range(3)]
+        decision = {}
+        for kind, (raw, wire) in render(regional_context={
+                "rounds": rounds, "baseline": None, "at": stamp, "batch": "fixture",
+                "scheduled": False, "policy": "test"}, regional_decision=decision).items():
+            profile = p.guarded_at(raw, wire, stamp)
+            groups = {g["name"]: g for g in profile["proxy-groups"]}
+            self.assertNotIn("ChatGPT SG", groups)
+            self.assertEqual(groups["ChatGPT"]["proxies"], [
+                "First|SG|1", "Special|SG|5×|5", "Special|SG|1×|6", "Second|US|2", "Special|US|2×|8"])
+            self.assertEqual(set(wire[3]["ChatGPT"]), set(groups["ChatGPT"]["proxies"]))
+            self.assertEqual(groups["ChatGPT"]["interval"], 120 if kind == p.PHONE else 60)
+            expired = p.guarded_at(raw, wire, stamp + 12 * HOUR)
+            self.assertEqual(next(g for g in expired["proxy-groups"] if g["name"] == "ChatGPT")["proxies"],
+                             ["REJECT"])
         for kind, (raw, wire) in render().items():
             profile = p.guarded_at(raw, wire, stamp)
             groups = {g["name"]: g for g in profile["proxy-groups"]}
