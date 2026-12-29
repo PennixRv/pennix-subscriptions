@@ -36,6 +36,7 @@ from urllib.request import (
 import yaml
 import legacy_policy
 import stability_shadow
+import stable_order
 
 from node_probe import (
     ENTRY_IPV4_HOURS,
@@ -184,7 +185,7 @@ def load_configuration(path):
               "inventory_cidr", "dns_overrides"}
     if not isinstance(config, dict) or set(config) - {"probes", "pc_tun_mtu", "native_unlock_job",
                                                        "guard_downloads", "pokemon", "version", "roles",
-                                                       "policy_mode"} != fields:
+                                                       "policy_mode", "chatgpt_ordering"} != fields:
         raise ValueError("Invalid publisher configuration keys")
 
     for key in ("api", "verify_origin", "geo_origin"):
@@ -262,11 +263,15 @@ def load_configuration(path):
     if REGIONAL and (not probes or not {"primary", "exit"} <= probes.keys()
                      or ("health" in probes and "chatgpt" not in probes)):
         raise ValueError("Invalid regional probe configuration")
+    ordering = config.get("chatgpt_ordering")
+    if ordering is not None and (ordering != "stable-v1" or not REGIONAL or "health" in probes):
+        raise ValueError("Stable regional ordering requires the single-target regional policy")
     if probes and "chatgpt" in probes and not (POKEMON or REGIONAL):
         raise ValueError("ChatGPT dedicated probes require the guarded three-source publisher")
     return argparse.Namespace(domain=config["domain"], geo_origin=config["geo_origin"], native_unlock_job=job,
                               verify_origin=config["verify_origin"], guard_downloads=guard_downloads,
-                              probes=probes, promotion=None if REGIONAL else promotion_environment())
+                              probes=probes, promotion=None if REGIONAL else promotion_environment(),
+                              chatgpt_ordering=ordering)
 
 
 def load_source_model(config):
@@ -1516,6 +1521,14 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, 
         members = root["proxies"]
         expiry = group_until.get(name, {})
         if REGIONAL and name == CHATGPT:
+            if not set(REGIONAL_POOLS.values()) & groups_by_name.keys():
+                if (root["type"] != "fallback" or
+                        (set(members) != set(expiry) if expiry else members != ["REJECT"])
+                        or len(members) != len(set(members))
+                        or any(expiry[n] > node_until[n] for n in expiry)):
+                    raise ValueError("Invalid direct regional membership")
+                seen = set(expiry)
+                continue
             if root["type"] != "fallback" or members != list(REGIONAL_POOLS.values()) or expiry:
                 raise ValueError("Regional policy requires ordered SG and US pools")
             seen = set()
@@ -1579,8 +1592,9 @@ def guarded_template(profile, node_until, group_until, *, pokemon_policy=False, 
             raise ValueError("Missing regional ChatGPT group")
         labels = {row["name"] for row in SOURCE_MODEL if row["enabled"] and row["purposes"] == ["chatgpt"]}
         dedicated = {name for name in nodes if name.split("|", 1)[0] in labels}
-        pools = set(REGIONAL_POOLS.values())
-        if (not dedicated <= seen or rule_targets(profile["rules"]) & (dedicated | pools | {"GLOBAL"})
+        pools = set(REGIONAL_POOLS.values()) if set(REGIONAL_POOLS.values()) & groups_by_name.keys() else {CHATGPT}
+        if (not dedicated <= seen or rule_targets(profile["rules"]) & (
+                dedicated | set(REGIONAL_POOLS.values()) | {"GLOBAL"})
                 or any((dedicated.intersection(refs) and name not in pools)
                        or (pools.intersection(refs) and name != CHATGPT)
                        or CHATGPT in refs or (name in dedicated and refs)
@@ -1884,7 +1898,7 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
                  preferred_order=None, orders=None, rates=None, released=(),
                  priority=None, previous_priority=None, shadow_sample=None, chatgpt_health_url=None,
                  retain_chatgpt=None, denied_chatgpt=(), ranking_context=None, ranking=None,
-                 primary_health_url=None, runtime=None):
+                 primary_health_url=None, runtime=None, regional_context=None, regional_decision=None):
     ipv4 = observations["ipv4_verified"]
     all_paths = explicit_paths(proxies) if REGIONAL else None
     proxies = verified_ipv4_proxies(proxies, ipv4, now)
@@ -1907,6 +1921,16 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
     if REGIONAL:
         regional = regional_members(all_paths, ordinary, records, observations, rates or {}, blocked,
                                     retain_chatgpt, primary_health_url, now)
+        if regional_context is not None:
+            regional_decision.update(stable_order.decide(
+                {country: regional[pool] for country, pool in REGIONAL_POOLS.items()}, paths,
+                **regional_context, runtime=runtime, candidates={
+                    identity: row[0] for identity, row in regional_routes(
+                        all_paths, records, rates or {}, blocked)[0].items()}))
+            regional = {
+                pool: {name: regional[pool][name] for identity in regional_decision["members"][country]
+                       for name in regional[pool] if identities[name] == identity}
+                for country, pool in REGIONAL_POOLS.items()}
     elif full_names:
         retained_pokemon = (retain_chatgpt or {}).get(CHATGPT_SG, {})
         rates = rates or {}
@@ -2032,8 +2056,13 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             pools = source_pools(name, ordinary)
             group = {"name": name, "type": "fallback", "proxies": pools, **test}
         elif REGIONAL and name == CHATGPT:
-            pools = [test_pool(pool, members, chatgpt=True) for pool, members in regional.items()]
-            group = {"name": name, "type": "fallback", "proxies": pools, **chatgpt_test}
+            if regional_context is not None:
+                direct = {n: expiry for members in regional.values() for n, expiry in members.items()}
+                service_deadlines[CHATGPT] = direct
+                group = {"name": name, "type": "fallback", "proxies": list(direct) or ["REJECT"], **chatgpt_test}
+            else:
+                pools = [test_pool(pool, members, chatgpt=True) for pool, members in regional.items()]
+                group = {"name": name, "type": "fallback", "proxies": pools, **chatgpt_test}
         elif name in AI_SERVICE:
             members = {node: businesses[AI_SERVICE[name]][node]
                        for node in sorted(businesses[AI_SERVICE[name]],
@@ -2121,6 +2150,8 @@ def guarded_pair(bundle, proxies, observations, domain, geo_origin, now, *, oper
             group["proxies"] = [DEFAULT, *(n for n in ordinary if n not in dedicated_paths)]
         roots.append(group)
     config["proxy-groups"] = [*roots, *auto_groups]
+    if regional_context is not None:
+        config["proxy-groups"].append({"name": "GLOBAL", "type": "select", "proxies": [DEFAULT]})
     for group in config["proxy-groups"]:
         if group["type"] == "fallback" or (REGIONAL and group["name"] in REGIONAL_POOLS.values()):
             group["interval"] = 60
@@ -2693,6 +2724,14 @@ def ranking_context(previous, probes, at, *, retained=False, promotion=stability
 
 def verify_ranking(candidate, args, *, rebuild=False, recover=False):
     if REGIONAL:
+        if getattr(args, "chatgpt_ordering", None) == "stable-v1":
+            decision = stable_order.validate(candidate["regional_order"])
+            for wire in candidate["snapshots"].values():
+                paths = explicit_paths(wire[0])
+                group = next(g for g in wire[1] if g["name"] == CHATGPT)
+                actual = [paths[name][1] for name in group["proxies"] if name != "REJECT"]
+                if actual != [key for region in decision["regions"] for key in decision["members"][region]]:
+                    raise RuntimeError("Regional direct members differ from the frozen order")
         if rebuild:
             slot = candidate["stability"].get("slot")
             rebuilt = build_preview(args, revalidate=True, native_after=datetime.fromisoformat(slot) if slot else None,
@@ -2851,6 +2890,8 @@ def verify_stability(candidate, args):
                      or candidate.get("chatgpt_health_url") != args.probes["primary"]
                      or not matches_regional_probes(candidate, args.probes)):
         raise RuntimeError("Regional policy or probe changed")
+    if REGIONAL and ("regional_order" in candidate) != (getattr(args, "chatgpt_ordering", None) == "stable-v1"):
+        raise RuntimeError("Regional ordering policy changed")
     if POKEMON and (candidate.get("chatgpt_policy") != CHATGPT_POLICY
                     or not isinstance(candidate.get("chatgpt_priority"), dict)):
         raise RuntimeError("Regenerate the guarded preview with ChatGPT source priority evidence")
@@ -2901,7 +2942,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
                         or not isinstance(preparation.get("rounds"), list)
                         or len(preparation["rounds"]) > 3):
         raise RuntimeError("Invalid private stability preparation")
-    policy_version = "regional" if REGIONAL else CHATGPT_POLICY if POKEMON else 2
+    ordering_policy = getattr(args, "chatgpt_ordering", None)
+    policy_version = ordering_policy or ("regional" if REGIONAL else CHATGPT_POLICY if POKEMON else 2)
     uncommitted = (preparation.get("policy") == policy_version
                    and preparation.get("slot") == slot and preparation.get("rounds")
                    and epoch_ms() < preparation["rounds"][0]["round"] + 12 * HOUR
@@ -3001,6 +3043,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
     if not uncommitted or preparation.get("input") != binding:
         preparation = {"version": 1, "policy": policy_version, "input": binding,
                        "slot": slot, "paths": paths, "rounds": []}
+        if ordering_policy:
+            preparation["scheduled"] = scheduled_slot is not None
         if POKEMON:
             preparation["pokemon"] = with_pokemon
             if not with_pokemon:
@@ -3155,6 +3199,26 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
             extra["withdrawals"] = withdrawals["paths"]
         if REGIONAL:
             extra.update(rates=multiplier_rates(aliases), runtime={n: numbers[path] for n, path in paths.items()})
+            if ordering_policy:
+                if "regional_context" not in preparation:
+                    baseline = deepcopy(previous_release.get("regional_order"))
+                    rejoined = {key for key, row in withdrawals["paths"].items()
+                                if row["state"] == "released" and
+                                row["revision"] > previous_release.get("chatgpt_withdrawals", 0)}
+                    if baseline is not None and rejoined:
+                        stable_order.validate(baseline)
+                        baseline["members"] = {region: [key for key in keys if key not in rejoined]
+                                               for region, keys in baseline["members"].items()}
+                        for event in baseline["history"]:
+                            for key in rejoined:
+                                event["samples"].pop(key, None)
+                    preparation["regional_context"] = {
+                        "rounds": rounds, "baseline": baseline,
+                        "at": rounds[-1]["finished"], "batch": slot or str(rounds[0]["round"]),
+                        "scheduled": preparation["scheduled"],
+                        "policy": snapshot_stamp([ordering_policy, args.probes["primary"], "HEAD", 204, 5000])}
+                    write_state(preparation_path, preparation)
+                extra.update(regional_context=preparation["regional_context"], regional_decision=ranking)
             if policy and args.probes["primary"] not in round_record.get("client_health_controls", ()):
                 url, retained = confirmed_chatgpt(previous_release, epoch_ms())
                 extra["retain_chatgpt"] = retained if url == args.probes["primary"] else {}
@@ -3244,6 +3308,8 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         candidate.update(chatgpt_policy="regional", chatgpt_health_url=args.probes["primary"],
                          probe_settings=snapshot_stamp(args.probes),
                          chatgpt_baseline_round=previous_release.get("round"))
+        if ordering_policy:
+            candidate["regional_order"] = ranking
         candidate["source_commits"] = (previous_release.get("source_commits", {}) |
                                        {name: row["task"] for name, row in sources.items() if "task" in row})
     if POKEMON:
@@ -3631,6 +3697,9 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                                   source_commits=candidate["source_commits"])
             if "probe_settings" in candidate:
                 release_record["probe_settings"] = candidate["probe_settings"]
+            if "regional_order" in candidate:
+                release_record["regional_order"] = deepcopy(candidate["regional_order"])
+                release_record["regional_order"]["confirmed_at"] = epoch_ms()
         if POKEMON:
             release_record.update({key: candidate[key] for key in
                                    ("pokemon_integration", "pokemon_present", "chatgpt_withdrawals",

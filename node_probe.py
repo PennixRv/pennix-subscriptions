@@ -768,6 +768,7 @@ def collect_round(proxies, settings, prior, *, health_only=False, throughput_nam
             "path_elapsed_ms": sum(row["elapsed_ms"] or 0 for row in settings["_primary_attempts"].values()),
             "samples": {identity: list(row["client_checks"].get(target, ("unknown", None)))
                         for identity, row in endpoints.items()},
+            "observed_at": {identity: row["observed_at"] for identity, row in endpoints.items()},
         }
     for row in endpoints.values():
         states = row["states"]
