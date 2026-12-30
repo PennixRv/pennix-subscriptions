@@ -63,7 +63,8 @@ def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
         if marker.exists():
             prior = json.loads(marker.read_bytes())
             if (prior["slot"] > slot or (prior["slot"] == slot and
-                    (not guarded or prior["status"] in {"verified", "verified_two_sources", "verified_sources"}
+                    (not guarded or prior["status"] in {"verified", "verified_two_sources", "verified_sources",
+                                                        "confirmed_cleanup_pending"}
                      or now.isoformat() < prior["retry_after"]))):
                 return
         if (home / "pending-release.json").exists():
@@ -87,6 +88,10 @@ def attempt(slot, home, publish, *, guarded=False, now=None, clock=None):
                 record["retry_after"] = (clock() + timedelta(minutes=5)).isoformat()
             write_state(marker, {**record, "status": "waiting_native"})
             print(f"Scheduled publication waiting: {error}", flush=True)
+        except publisher.ConfirmedCleanupPending as error:
+            write_state(marker, {**record, "status": "confirmed_cleanup_pending",
+                                 "round": error.round, "batch": error.batch})
+            print("Scheduled publication confirmed; local cleanup requires readback recovery", flush=True)
         except Exception as error:  # noqa: BLE001 - record failed slot and redact external errors
             if guarded:
                 record["retry_after"] = (clock() + timedelta(minutes=30)).isoformat()

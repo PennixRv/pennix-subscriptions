@@ -329,5 +329,119 @@ class DownloadGuardTest(unittest.TestCase):
             self.download()
 
 
+    def test_confirmed_cleanup_failure_recovers_by_readback_even_after_journal_unlink(self):
+        script = publisher.guarded_script(self.candidate["snapshots"])
+        candidate = self.candidate
+        args = SimpleNamespace(guard_downloads=True, verify_origin="https://fixture.invalid")
+        original_unlink = Path.unlink
+        for fault in ("unlink", "directory_sync"):
+            with self.subTest(fault=fault):
+                write_state(self.home / "shares.json", self.shares)
+                write_state(self.home / "guarded-preview.json", candidate)
+                write_state(self.release, {"round": candidate["round"], "batch": candidate["batch"],
+                                          "script": publisher.digest_text(script)})
+                write_state(self.pending, {"version": publisher.GUARDED_TRANSACTION_VERSION,
+                                          "candidate": candidate, "shares": self.shares})
+                def unlink(path, **kwargs):
+                    if fault == "unlink" and path == self.pending:
+                        raise PermissionError("fixture_cleanup_failure")
+                    return original_unlink(path, **kwargs)
+                with (patch.multiple(publisher, HOME=self.home, ROOT_DNS=dict.fromkeys(self.shares, {}),
+                                     SOURCE_MODEL=None, REGIONAL=False, epoch_ms=lambda: self.now,
+                                     enabled_airports=lambda: (), managed_script=lambda key: (1, script),
+                                     read_subscription=lambda name, *args, **kwargs: self.shares[name],
+                                     template_matches=lambda *args: True),
+                      patch.object(publisher, "guarded_readback") as readback,
+                      patch.object(publisher, "api") as api,
+                      patch.object(publisher, "template") as template,
+                      patch.object(publisher, "build_preview") as preview):
+                    with (patch.object(Path, "unlink", unlink),
+                          patch.object(publisher, "sync_directory",
+                                       side_effect=OSError("fixture_sync_failure") if fault == "directory_sync" else None),
+                          self.assertRaises(publisher.ConfirmedCleanupPending) as caught):
+                        publisher.run_guarded(args, "key", recover=True)
+                    self.assertEqual((caught.exception.round, caught.exception.batch), (5, "fixture"))
+                    self.assertEqual(self.pending.exists(), fault == "unlink")
+                    publisher.run_guarded(args, "key", recover=True)
+                    self.assertFalse(self.pending.exists())
+                    self.assertEqual(readback.call_count, 6)
+                    api.assert_not_called()
+                    template.assert_not_called()
+                    preview.assert_not_called()
+                    if fault == "directory_sync":
+                        with self.assertRaisesRegex(RuntimeError, "only readback"):
+                            publisher.run_guarded(args, "key", recover=True, refresh=True)
+                        write_state(self.home / "shares.json", {})
+                        with self.assertRaisesRegex(RuntimeError, "registered native identity"):
+                            publisher.run_guarded(args, "key", recover=True)
+                        write_state(self.home / "shares.json", self.shares)
+                        wrong = candidate | {"round": candidate["round"] + 1}
+                        write_state(self.home / "guarded-preview.json", wrong)
+                        with self.assertRaisesRegex(RuntimeError, "matching confirmed"):
+                            publisher.run_guarded(args, "key", recover=True)
+                        api.assert_not_called()
+                        template.assert_not_called()
+                        preview.assert_not_called()
+
+    def test_expired_confirmed_cleanup_requires_refusal_and_never_republishes(self):
+        from urllib.error import HTTPError, URLError
+        script = publisher.guarded_script(self.candidate["snapshots"])
+        args = SimpleNamespace(guard_downloads=True, verify_origin="https://fixture.invalid")
+        for fault in ("unlink", "directory_sync"):
+            with self.subTest(fault=fault):
+                write_state(self.home / "shares.json", self.shares)
+                write_state(self.home / "guarded-preview.json", self.candidate)
+                write_state(self.release, {"round": 5, "batch": "fixture",
+                                          "script": publisher.digest_text(script)})
+                write_state(self.pending, {"version": publisher.GUARDED_TRANSACTION_VERSION,
+                                          "candidate": self.candidate, "shares": self.shares})
+                original_unlink = Path.unlink
+                def unlink(path, **kwargs):
+                    if fault == "unlink" and path == self.pending:
+                        raise PermissionError("fixture")
+                    return original_unlink(path, **kwargs)
+                clock = [self.now]
+                with (patch.multiple(publisher, HOME=self.home, ROOT_DNS=dict.fromkeys(self.shares, {}),
+                                     SOURCE_MODEL=None, REGIONAL=False, epoch_ms=lambda: clock[0],
+                                     enabled_airports=lambda: (), managed_script=lambda key: (1, script),
+                                     read_subscription=lambda name, *a, **kw: self.shares[name],
+                                     template_matches=lambda *a: True),
+                      patch.object(publisher, "guarded_readback") as readback,
+                      patch.object(publisher, "request") as request,
+                      patch.object(publisher, "api") as api,
+                      patch.object(publisher, "template") as template,
+                      patch.object(publisher, "build_preview") as preview):
+                    with (patch.object(Path, "unlink", unlink),
+                          patch.object(publisher, "sync_directory", side_effect=(
+                              OSError("fixture") if fault == "directory_sync" else None)),
+                          self.assertRaises(publisher.ConfirmedCleanupPending)):
+                        publisher.run_guarded(args, "key", recover=True)
+                    clock[0] = self.deadline + 1
+                    for response in (b"unexpected-success", URLError("offline"),
+                                     HTTPError("https://fixture.invalid", 401, "unauthorized", {}, None)):
+                        with self.subTest(response=type(response).__name__):
+                            request.side_effect = response if isinstance(response, Exception) else None
+                            request.return_value = response
+                            with self.assertRaises((RuntimeError, URLError)):
+                                publisher.run_guarded(args, "key", recover=True)
+                            self.assertEqual(self.pending.exists(), fault == "unlink")
+                    # Frozen admission drift must fail even if the public guard refuses.
+                    write_state(self.receipt, self.admission | {"batch": "other"})
+                    request.reset_mock()
+                    with self.assertRaisesRegex(RuntimeError, "download admission"):
+                        publisher.run_guarded(args, "key", recover=True)
+                    request.assert_not_called()
+                    write_state(self.receipt, self.admission)
+                    request.side_effect = lambda *a, **kw: (_ for _ in ()).throw(
+                        HTTPError("https://fixture.invalid", 503, "unavailable", {}, None))
+                    publisher.run_guarded(args, "key", recover=True, refresh=fault == "unlink")
+                    self.assertFalse(self.pending.exists())
+                    self.assertEqual(json.loads(self.receipt.read_bytes()), self.admission)
+                    self.assertEqual(readback.call_count, 3)
+                    api.assert_not_called()
+                    template.assert_not_called()
+                    preview.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

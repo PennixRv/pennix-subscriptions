@@ -24,6 +24,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time_ns
 from unicodedata import normalize
 from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import (
     HTTPHandler,
     HTTPRedirectHandler,
@@ -52,7 +53,7 @@ from node_probe import (
 from qualification import HOUR, STABILITY_GAP, Observation, exit_region, qualified_deadlines, stability_deadlines
 from source_fetch import bound_connection, download_source, source_tunnel
 from state import sync_directory, write_state
-from validation import GEO, check_core
+from validation import GEO, check_core, validation_run
 
 API = "http://sublinkpro:8000"
 DB = Path("/app-data/db/sublink.db")
@@ -124,6 +125,22 @@ class StabilityPending(RuntimeError):
     def __init__(self, retry_after):
         super().__init__("Waiting for separated stability rounds")
         self.retry_after = retry_after
+
+
+class ConfirmedCleanupPending(RuntimeError):
+    def __init__(self, candidate):
+        super().__init__("Guarded release is confirmed; only local cleanup and readback remain")
+        self.round = candidate["round"]
+        self.batch = candidate["batch"]
+
+
+def cleanup_confirmed(journal, candidate):
+    try:
+        (HOME / "guarded-bindings.json").unlink(missing_ok=True)
+        journal.unlink(missing_ok=True)
+        sync_directory(journal.parent)
+    except OSError as error:
+        raise ConfirmedCleanupPending(candidate) from error
 
 
 REQUEST_BUDGET = ContextVar("request_budget")
@@ -969,14 +986,14 @@ def guarded_inputs(job, phase, *, after=None, include_pokemon=None, diagnostics=
 
     def read(db):
         try:
-            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON or REGIONAL),
+            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON or SOURCE_MODEL is not None),
                                      include_pokemon=bool(POKEMON and include_pokemon is not False))
         except PokemonFieldsPending:
             if include_pokemon:
                 raise
             if diagnostics is not None:
                 diagnostics["optional_source"] = "inventory_conflict"
-            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON))
+            members = inventory_rows(db, allow_empty_source=True, committed_fields=bool(POKEMON or SOURCE_MODEL is not None))
         jobs = {}
         for source in SOURCES:
             binding = source_binding(source)["job"] if REGIONAL else job
@@ -2266,7 +2283,7 @@ def guarded_readback(origin, share, raw, wire, *, direct=False, publication_proo
     return payload
 
 
-def download_admission(candidate, shares):
+def download_admission(candidate, shares, *, qualified=True):
     """Seal only the three native identities and the independently checked wire."""
     if set(shares) != set(DOWNLOAD_PROFILES) or set(candidate["templates"]) != set(shares):
         raise RuntimeError("Download admission requires exactly the three native shares")
@@ -2281,7 +2298,7 @@ def download_admission(candidate, shares):
         raw = candidate["templates"][kind]
         stamp = raw["x-home-snapshot"]
         wire = candidate["snapshots"][stamp]
-        if ordinary_until(raw, wire) <= epoch_ms():
+        if qualified and ordinary_until(raw, wire) <= epoch_ms():
             raise RuntimeError("Download admission has no currently qualified path")
         static = {k: v for k, v in raw.items() if k not in (*DOWNLOAD_DYNAMIC, "x-home-snapshot")}
         profiles[token] = {"kind": kind, "stamp": stamp, "static": snapshot_stamp(static), "wire": wire}
@@ -2544,7 +2561,8 @@ def prepare_inventory(airports, *, source_fields_degraded=None, retained_sources
         raise RuntimeError("Existing restricted native inventory is required")
     def read_inventory():
         return snapshot(allow_empty_source=source_fields_degraded is not None,
-                        include_pokemon=bool(POKEMON and include_pokemon), committed_fields=bool(POKEMON or REGIONAL))
+                        include_pokemon=bool(POKEMON and include_pokemon),
+                        committed_fields=bool(POKEMON or SOURCE_MODEL is not None))
 
     members = read_inventory()
     inventory = yaml.load(request(API + raw_share["url"],
@@ -3171,7 +3189,7 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         if not revalidate:
             preparation_path.unlink()
         raise NativeUnlockPending("Completed preparation has no stable path; begin a fresh set of rounds")
-    with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
+    with validation_run(SPOOL) as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
         exits = {item["identity"]: item["exit_ip"] for item in round_record["records"]
@@ -3282,9 +3300,11 @@ def build_preview(args, *, native_after=None, scheduled_slot=None, stop_requeste
         for kind, (raw, wire) in configs.items():
             snapshots[raw["x-home-snapshot"]] = wire
             if not revalidate:
-                check_core(staging, kind, "guarded-raw", dump_profile(raw).encode())
+                check_core(staging, kind, "guarded-raw", dump_profile(raw).encode(),
+                           **({"stop_requested": stop_requested} if stop_requested else {}))
                 rendered = guarded_at(raw, wire, epoch_ms())
-                check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode())
+                check_core(staging, kind, "guarded-candidate", dump_profile(rendered).encode(),
+                           **({"stop_requested": stop_requested} if stop_requested else {}))
     candidate = {
         "batch": batch, "round": round_record["round"], "outage": round_record["outage"],
         "entry_ipv4_policy": 1,
@@ -3420,7 +3440,8 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                 expected_candidate=None, validate_candidate=None):
     """Advance guarded native targets without replaying earlier eligibility."""
     journal = HOME / "pending-release.json"
-    if journal.exists() != recover:
+    read_only_cleanup = recover and not journal.exists()
+    if journal.exists() and not recover:
         raise RuntimeError("Guarded release must either start clean or explicitly recover its pending transaction")
     targets = {kind: PREFIX + kind + ".yaml" for kind in (*ROOTS, PHONE) if kind in ROOT_DNS}
     airports = enabled_airports()
@@ -3439,8 +3460,23 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     if refresh and not recover:
         raise RuntimeError("Guarded refresh requires a pending recovery")
     if recover:
-        data = journal.read_bytes()
-        pending = json.loads(data)
+        if read_only_cleanup:
+            if refresh or settled_digest:
+                raise RuntimeError("Confirmed cleanup without a journal permits only readback")
+            if json.loads((HOME / "shares.json").read_bytes()) != shares:
+                raise RuntimeError("Confirmed cleanup shares differ from the registered native identity")
+            candidate = json.loads((HOME / "guarded-preview.json").read_bytes())
+            confirmed = json.loads((HOME / "guarded-release.json").read_bytes())
+            if any(confirmed.get(field) != value for field, value in {
+                    "round": candidate["round"], "batch": candidate["batch"],
+                    "script": digest_text(guarded_script(candidate["snapshots"])),
+            }.items()):
+                raise RuntimeError("No pending transaction or matching confirmed cleanup candidate")
+            pending = {"version": GUARDED_TRANSACTION_VERSION, "shares": shares, "candidate": candidate}
+            data = b""
+        else:
+            data = journal.read_bytes()
+            pending = json.loads(data)
         if pending.get("version") != GUARDED_TRANSACTION_VERSION or pending["shares"] != shares:
             raise RuntimeError("Pending guarded transaction has a different native identity")
         if pending["candidate"].get("source_model") != source_model_stamp():
@@ -3530,20 +3566,22 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
     if set(snapshots) != {raw["x-home-snapshot"] for raw in candidate["templates"].values()}:
         raise RuntimeError("Guarded preview has unrelated snapshot payloads")
     download_guard = getattr(args, "guard_downloads", False)
-    if download_guard:
-        admission = download_admission(candidate, shares)
-        largest = {**pending, "in_flight": max((*targets, "script"), key=len),
-                   "admission_round": admission["round"], "admission_batch": admission["batch"],
-                   "download_proof": {"expires": 2**53 - 1,
-                                      "shares": dict.fromkeys(admission["profiles"], "0" * 64)}}
-        if len(json.dumps(largest, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > 4 * DOWNLOAD_MAX_BODY:
-            raise RuntimeError("Pending guarded release exceeds the approved state size before native writes")
-
-    def confirm_downloads():
+    def confirm_downloads(*, cleanup=False):
         for kind, raw in candidate["templates"].items():
             with readback_stage("confirmed-subscription", kind):
-                guarded_readback(args.verify_origin, shares[kind]["url"], raw,
-                                 snapshots[raw["x-home-snapshot"]], direct=True)
+                wire = snapshots[raw["x-home-snapshot"]]
+                if cleanup and ordinary_until(raw, wire) <= epoch_ms():
+                    # Expired confirmation is still committed; only its fail-closed response is valid.
+                    try:
+                        request(args.verify_origin + shares[kind]["url"], direct=True, limit=DOWNLOAD_MAX_BODY)
+                    except HTTPError as error:
+                        with error:
+                            if error.code != 503:
+                                raise
+                    else:
+                        raise RuntimeError("Expired confirmed subscription was not refused")
+                else:
+                    guarded_readback(args.verify_origin, shares[kind]["url"], raw, wire, direct=True)
 
     if recover and not refresh and not pending.get("in_flight"):
         record_path = HOME / "guarded-release.json"
@@ -3557,13 +3595,21 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
                 raise RuntimeError("Already-confirmed release differs from its native state")
             if download_guard:
                 admission = json.loads((HOME / DOWNLOAD_ADMISSION).read_bytes())
-                if admission != download_admission(candidate, shares):
+                if admission != download_admission(candidate, shares, qualified=False):
                     raise RuntimeError("Already-confirmed release differs from its download admission")
-                confirm_downloads()
-            (HOME / "guarded-bindings.json").unlink(missing_ok=True)
-            journal.unlink()
-            sync_directory(journal.parent)
+                confirm_downloads(cleanup=True)
+            cleanup_confirmed(journal, candidate)
             return
+    if read_only_cleanup:
+        raise RuntimeError("Confirmed cleanup identity changed; native writes are forbidden")
+    if download_guard:
+        admission = download_admission(candidate, shares)
+        largest = {**pending, "in_flight": max((*targets, "script"), key=len),
+                   "admission_round": admission["round"], "admission_batch": admission["batch"],
+                   "download_proof": {"expires": 2**53 - 1,
+                                      "shares": dict.fromkeys(admission["profiles"], "0" * 64)}}
+        if len(json.dumps(largest, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > 4 * DOWNLOAD_MAX_BODY:
+            raise RuntimeError("Pending guarded release exceeds the approved state size before native writes")
 
     def verify_inventory(phase):
         verify_stability(candidate, args)
@@ -3634,7 +3680,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         write_state(journal, pending)
 
     verify_inventory("preflight-sources")
-    with (TemporaryDirectory(dir=SPOOL, prefix="run-") as temp, ExitStack() as rules_fence,
+    with (validation_run(SPOOL) as temp, ExitStack() as rules_fence,
           ((HOME / DOWNLOAD_FENCE).open("a") if download_guard else nullcontext()) as download_fence):
         staging = Path(temp)
         preflight(staging)
@@ -3739,9 +3785,7 @@ def run_guarded(args, key, *, recover=False, settled_digest=None, refresh=False,
         write_state(HOME / "guarded-release.json", release_record)
         if download_guard:
             confirm_downloads()
-        (HOME / "guarded-bindings.json").unlink(missing_ok=True)
-        journal.unlink()
-        sync_directory(journal.parent)
+        cleanup_confirmed(journal, candidate)
     print("degraded" if candidate["degraded_sources"] or candidate.get("outage") else "verified",
           "guarded native publication", candidate["batch"])
 
@@ -3785,7 +3829,7 @@ def run(args, key, recover_only=False, settled_digest=None):
         return
     root_shares = get_shares()
     (proxies, preferred, telegram, _), registry, _ = prepare_inventory(airports)
-    with TemporaryDirectory(dir=SPOOL, prefix="run-") as temporary:
+    with validation_run(SPOOL) as temporary:
         staging = Path(temporary)
         bundle, batch = rule_snapshot(staging)
         configs = derive_profiles(candidate(bundle, proxies, preferred, telegram, args.domain, args.geo_origin),

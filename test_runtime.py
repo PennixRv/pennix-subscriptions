@@ -264,6 +264,23 @@ with (patch.dict(schedule.os.environ, {"PUBLISH_SCHEDULE_ENABLED": "1", "PUBLISH
                 ):
                     validation.check_core(directory, "openclash", "preflight", b"fixture")
 
+    def test_confirmed_cleanup_is_not_a_failed_or_repeatable_slot(self):
+        now = datetime(2026, 12, 30, 6, 5, tzinfo=schedule.ZONE)
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            def confirmed():
+                raise publisher.ConfirmedCleanupPending({"round": 42, "batch": "fixture"})
+            schedule.attempt(now.isoformat(), home, confirmed, guarded=True, now=now)
+            record = json.loads((home / ".guarded-scheduled-slot.json").read_bytes())
+            self.assertEqual(record["status"], "confirmed_cleanup_pending")
+            self.assertEqual((record["round"], record["batch"]), (42, "fixture"))
+            schedule.attempt(now.isoformat(), home, lambda: self.fail("confirmed slot replay"),
+                             guarded=True, now=now + timedelta(hours=1))
+            (home / "pending-release.json").write_text("{}")
+            later = now + timedelta(hours=6)
+            schedule.attempt(later.isoformat(), home, lambda: self.fail("unsettled pending"),
+                             guarded=True, now=later)
+
 
 if __name__ == "__main__":
     unittest.main()

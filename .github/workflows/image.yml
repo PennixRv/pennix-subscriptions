@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,17 +26,34 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Verify release source
-        if: github.ref_type == 'tag' && github.event_name == 'push'
-        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Test release metadata
+        run: python3 .github/test_image_release.py
       - name: Test source
         run: |
           python3 -m venv "$RUNNER_TEMP/subscriptions-venv"
           "$RUNNER_TEMP/subscriptions-venv/bin/pip" install PyYAML==6.0.2
           "$RUNNER_TEMP/subscriptions-venv/bin/python" -W error::ResourceWarning -m unittest -v
-      - name: Build and test Compose
+      - name: Registry login
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Select tested image input
+        id: release
+        run: python3 .github/image_release.py prepare
+      - name: Build image
+        if: steps.release.outputs.mode != 'promote'
         run: |
-          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag home-subscriptions:local .
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" --tag home-subscriptions:local .
+      - name: Test Compose and image
+        run: |
           python3 smoke_compose.py
           fixture=$(mktemp -d "$RUNNER_TEMP/probe.XXXXXX")
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
@@ -43,31 +65,6 @@ jobs:
             home-subscriptions:local -W error::ResourceWarning /app/smoke_node_probe.py /fixture/cert.pem /fixture/key.pem
           docker run --rm --network none --entrypoint sh home-subscriptions:local -ec \
             'apk info -v | sort; mihomo -v; mihomo-source -v'
-      - name: Publish release tag
-        if: github.ref_type == 'tag' && github.event_name == 'push'
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -o pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker tag home-subscriptions:local "$image"
-          # Containerd may report a manifest ID rather than the saved config ID.
-          archive="$RUNNER_TEMP/tested-image.tar"
-          docker image save --output "$archive" home-subscriptions:local
-          config=$(tar -xOf "$archive" manifest.json | jq -er 'if length == 1 then .[0].Config else error("expected one tested image") end')
-          tested="sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d ' ' -f1)"
-          rm "$archive"
-          test "$(docker image inspect home-subscriptions:local --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
-          manifest=$(docker buildx imagetools inspect --raw "$image" 2>"$RUNNER_TEMP/registry-error") || {
-            grep -Eiq 'manifest unknown|: not found$' "$RUNNER_TEMP/registry-error" || {
-              cat "$RUNNER_TEMP/registry-error" >&2; exit 1;
-            }
-            docker push --platform linux/amd64 "$image"
-            manifest=$(docker buildx imagetools inspect --raw "$image")
-          }
-          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
-          manifest=$(docker buildx imagetools inspect --raw "${image%:*}@$digest")
-          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
-          printf 'Commit: `%s`\n\nImage: `%s@%s`\n\nPlatform: `linux/amd64`\n\nTested config: `%s`\n' \
-            "$GITHUB_SHA" "${image%:*}" "$digest" "$tested" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish tested candidate or release
+        if: steps.release.outputs.mode == 'build' || steps.release.outputs.mode == 'promote'
+        run: python3 .github/image_release.py publish
