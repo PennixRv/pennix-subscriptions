@@ -1,23 +1,48 @@
 """Synthetic TLS and chained CONNECT probe test; run in a network-none container."""
 
 import hashlib
+import http.client
 import os
 import select
 import socket
 import socketserver
 import ssl
 import sys
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from subprocess import Popen
 from threading import Thread
 from time import monotonic, sleep
+from unittest.mock import patch
 
-from node_probe import DOWNLOAD_BLOCK, ProbeDeadline, collect_round, explicit_paths, measure_download, response
+from node_probe import DOWNLOAD_BLOCK, ProbeDeadline, collect_round, explicit_paths, measure_download, response, small_probe
 from qualification import Observation, qualified_deadlines
+from source_fetch import core_tunnel
 
 PAYLOAD = b"recognizable test data\n" * 1024
 BLOCK = b"A" * DOWNLOAD_BLOCK
 BLOCKS = 8
+
+
+def logged_probe(*args, **kwargs):
+    try:
+        return small_probe(*args, **kwargs)
+    except (OSError, http.client.HTTPException) as error:
+        print(f"Synthetic probe transport: {type(error).__name__}: {error}", file=sys.stderr)
+        raise
+
+
+def logged_core(args, **kwargs):
+    if args[0] == "mihomo-source":
+        kwargs.update(stdout=sys.stderr, stderr=sys.stderr)
+    return Popen(args, **kwargs)
+
+
+@contextmanager
+def logged_tunnel(config, *args, **kwargs):
+    # These fixtures contain only synthetic endpoints, never production proxy credentials.
+    with core_tunnel(config | {"log-level": "warning"}, *args, **kwargs) as port:
+        yield port
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -99,6 +124,9 @@ class StalledTransport(socketserver.BaseRequestHandler):
 def main(cert, key):
     os.environ["SSL_CERT_FILE"] = cert
     with ExitStack() as stack:
+        stack.enter_context(patch("node_probe.small_probe", logged_probe))
+        stack.enter_context(patch("node_probe.core_tunnel", logged_tunnel))
+        stack.enter_context(patch("source_fetch.subprocess.Popen", logged_core))
         def start(server):
             stack.callback(server.server_close)
             stack.callback(server.shutdown)
