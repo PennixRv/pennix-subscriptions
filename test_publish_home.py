@@ -1874,7 +1874,8 @@ class ReleaseTest(unittest.TestCase):
         with (patch.multiple(publisher, enabled_airports=lambda: [1, 2],
                              read_subscription=lambda name, *a, **kw: self.shares[name],
                              managed_script=lambda key: (1, script),
-                             download_admission=lambda *a: receipt),
+                             epoch_ms=lambda: 1000, ordinary_until=lambda *a: 1001,
+                             download_admission=lambda *a, **kw: receipt),
               patch.object(publisher, "api") as write,
               patch.object(publisher, "build_preview") as rebuild,
               patch.object(publisher, "guarded_readback", side_effect=RuntimeError("not ready")) as readback):

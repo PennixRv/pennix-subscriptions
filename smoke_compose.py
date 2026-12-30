@@ -20,7 +20,7 @@ import socket
 import sqlite3
 from tempfile import TemporaryDirectory
 from source_fetch import download_source, source_tunnel
-from validation import GEO, check_core
+from validation import GEO, check_core, validation_run
 import publisher
 from qualification import HOUR, Observation
 from node_probe import explicit_paths
@@ -44,7 +44,7 @@ with Path("/rule-state/.publish.lock").open("rb") as lock:
     else:
         raise AssertionError("Publisher did not see the host rule writer lock")
 
-with TemporaryDirectory(dir="/validation", prefix="run-") as work:
+with validation_run("/validation") as work:
     run = Path(work)
     for name in GEO.values():
         (run / name).write_bytes(b"unused synthetic fixture")

@@ -303,6 +303,29 @@ class SourceModelTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.load()
 
+    def test_ordinary_only_compatibility_reads_committed_fields_without_changing_legacy_inputs(self):
+        del self.config["roles"]["dedicated"]
+        self.config["sources"] = [row for row in self.config["sources"] if row["id"] != "special"]
+        self.load()
+        self.assertIsNone(p.POKEMON)
+        template = self.directory / "inventory.yaml"
+        template.write_text("proxies: []\n")
+        for model in (p.SOURCE_MODEL, None):
+            with (self.subTest(list_model=model is not None),
+                  patch.object(p, "SOURCE_MODEL", model), patch.object(p, "HOME", self.directory),
+                  patch.object(p, "read_native", side_effect=lambda phase, read: read(object())),
+                  patch.object(p, "inventory_rows", side_effect=RuntimeError("fixture_read_boundary")) as rows):
+                with self.assertRaisesRegex(RuntimeError, "fixture_read_boundary"):
+                    p.guarded_inputs("census", "test")
+                self.assertEqual(rows.call_args.kwargs["committed_fields"], model is not None)
+            with (patch.object(p, "SOURCE_MODEL", model),
+                  patch.object(p, "read_subscription", return_value={"url": "/synthetic"}),
+                  patch.object(p, "template_path", return_value=template),
+                  patch.object(p, "snapshot", side_effect=RuntimeError("fixture_read_boundary")) as snapshot):
+                with self.assertRaisesRegex(RuntimeError, "fixture_read_boundary"):
+                    p.prepare_inventory(())
+                self.assertEqual(snapshot.call_args.kwargs["committed_fields"], model is not None)
+
     def test_withdrawals_survive_removing_the_dedicated_role(self):
         self.load()
         with patch.object(p, "HOME", self.directory):
