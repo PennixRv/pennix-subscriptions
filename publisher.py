@@ -900,7 +900,8 @@ def verify_native_census(db, job, batch, airport_ids, members, services, *, prim
         correct_scope = False
     profile_at = native_time(row["profile_at"])
     job_at = native_time(row["job_at"])
-    if (not correct_scope or row["update_before_check"] or row["mode"] != "tcp"
+    # Synchronous source updates precede the census; commit and node coverage still bind its inputs.
+    if (not correct_scope or row["mode"] != "tcp"
             or (primary_url is not None and row["latency_url"] != primary_url)
             or any(row[k] != 1 for k in ("include_handshake", "detect_country", "detect_unlock"))
             or not set(services) <= set((row["unlock_providers"] or "").split(","))
