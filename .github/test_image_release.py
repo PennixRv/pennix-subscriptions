@@ -19,6 +19,13 @@ DECLARATION = f"Promote-Image: {SOURCE}\nTested-Config: {CONFIG}"
 
 
 class ImageReleaseTest(unittest.TestCase):
+    def test_workflow_preserves_annotated_tag_refs_and_other_event_defaults(self):
+        workflow = Path(__file__).with_name("workflows") / "image.yml"
+        checkout = workflow.read_text().split("- uses: actions/checkout@v4\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn("ref: ${{ github.ref_type == 'tag' && github.ref || '' }}", checkout)
+        self.assertIn("fetch-depth: 0", checkout)
+        self.assertIn("persist-credentials: false", checkout)
+
     def test_declaration_is_all_or_nothing_and_repository_bound(self):
         self.assertIsNone(release.declaration("ordinary release"))
         self.assertEqual(release.declaration(DECLARATION), {"source": SOURCE, "config": CONFIG})

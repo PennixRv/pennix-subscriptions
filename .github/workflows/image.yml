@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Keep annotated tag contents instead of refetching the event's peeled commit.
+          ref: ${{ github.ref_type == 'tag' && github.ref || '' }}
           persist-credentials: false
           fetch-depth: 0
       - name: Verify release source
