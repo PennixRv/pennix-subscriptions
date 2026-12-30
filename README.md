@@ -92,6 +92,8 @@ ChatGPT 另须同窗 OpenAI `available`、单跳原生绑定、IPv4 和 JSON 出
 
 SublinkPro 原生普查的 `mode=tcp` 仍调用 Mihomo `URLTest`，`includeHandshake=true` 采用首次请求，但其 expectedStatus 为 nil，不等同于发布侧严格 204。发布器另外校验原生 profile 当前延迟目标、设置时间、完整普查与逐节点证据，仍保留严格小米 HEAD 和 OpenAI／地区资格；原生延迟不直接混入新性能排名。
 
+原生v1.3.3的作业可用`UpdateBeforeCheck`，同步更新准确来源后才选取节点快照并建立普查任务。发布器同时支持该设置的false／true；完整成功的来源提交先于普查、准确来源范围／总数、profile、逐节点时序及无重叠等约束不变。变更作业设置本身不等于新普查或新资格。旧写者若不支持该设置，不能先启用再回切；先采用兼容写者，并按维护的确认与恢复边界安排设置变更及新普查。
+
 通用 `publisher.example.json` 仍是两源、未启用守卫的最小配置，不能直接加入专用探针。已有受保护三源部署在其现有私有 `probes` 下添加：
 
 ```json

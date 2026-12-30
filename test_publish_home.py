@@ -483,20 +483,38 @@ class ProfileTest(unittest.TestCase):
                                  latency_check_at=start.isoformat(), delay_time=499, delay_status="success",
                                  landing_ip="8.8.8.8", unlock_check_at=start.isoformat(), unlock_summary="{}")}
             args = db, members, cycle + timedelta(minutes=50), cycle
-            self.assertEqual(publisher.pokemon_inputs(*args)[0], ("job", start, end))
-            with self.assertRaises(publisher.NativeUnlockPending):
-                publisher.pokemon_inputs(*args, primary_url="new-target")
-            self.assertEqual(publisher.pokemon_inputs(*args, primary_url="latency")[0], ("job", start, end))
-            for change in ("UPDATE node_check_profiles SET include_handshake=0",
-                           "UPDATE node_check_jobs SET airport_ids='[1,4]'",
-                           "UPDATE node_check_profiles SET mode='mihomo'",
-                           "UPDATE tasks SET total=2 WHERE id='job'"):
-                db.execute("SAVEPOINT invalid")
-                db.execute(change)
-                with self.assertRaises(publisher.NativeUnlockPending):
-                    publisher.pokemon_inputs(*args)
-                db.execute("ROLLBACK TO invalid")
-                db.execute("RELEASE invalid")
+            for update_before_check in (0, 1):
+                with self.subTest(update_before_check=update_before_check):
+                    db.execute("UPDATE node_check_jobs SET update_before_check=?", (update_before_check,))
+                    self.assertEqual(publisher.pokemon_inputs(*args)[0], ("job", start, end))
+                    with self.assertRaises(publisher.NativeUnlockPending):
+                        publisher.pokemon_inputs(*args, primary_url="new-target")
+                    self.assertEqual(publisher.pokemon_inputs(*args, primary_url="latency")[0], ("job", start, end))
+                    for change in ("UPDATE node_check_profiles SET include_handshake=0",
+                                   "UPDATE node_check_jobs SET airport_ids='[1,4]'",
+                                   "UPDATE node_check_profiles SET mode='mihomo'",
+                                   "UPDATE tasks SET total=2 WHERE id='job'",
+                                   "UPDATE tasks SET status='error' WHERE id='source'",
+                                   "UPDATE tasks SET status='running' WHERE id='source'",
+                                   "UPDATE tasks SET message='partial' WHERE id='source'"):
+                        db.execute("SAVEPOINT invalid")
+                        db.execute(change)
+                        with self.assertRaises(publisher.NativeUnlockPending):
+                            publisher.pokemon_inputs(*args)
+                        db.execute("ROLLBACK TO invalid")
+                        db.execute("RELEASE invalid")
+                    for statement, value in (
+                        ("UPDATE tasks SET completed_at=? WHERE id='source'",
+                         (start + timedelta(seconds=1)).isoformat()),
+                        ("UPDATE node_check_jobs SET updated_at=?",
+                         (end + timedelta(seconds=3)).isoformat()),
+                    ):
+                        db.execute("SAVEPOINT invalid")
+                        db.execute(statement, (value,))
+                        with self.assertRaises(publisher.NativeUnlockPending):
+                            publisher.pokemon_inputs(*args)
+                        db.execute("ROLLBACK TO invalid")
+                        db.execute("RELEASE invalid")
 
     def test_native_non_available_statuses_are_diagnostics_not_qualifications(self):
         now = datetime.now(UTC).replace(microsecond=0)
@@ -889,6 +907,28 @@ class ProfileTest(unittest.TestCase):
                 db.commit()
                 before = dasho_proof()
                 self.assertTrue(before[-1])
+                db.execute("UPDATE node_check_jobs SET update_before_check=1")
+                db.commit()
+                preupdated = dasho_proof()
+                self.assertEqual(preupdated[0], before[0])
+                self.assertNotEqual(preupdated[1], before[1])
+                self.assertTrue(preupdated[-1])
+                original_source = db.execute(
+                    "SELECT status,completed_at FROM tasks WHERE id='source-1'").fetchone()
+                for statement, arguments in (
+                    ("UPDATE tasks SET status='error' WHERE id='source-1'", ()),
+                    ("UPDATE tasks SET completed_at=? WHERE id='source-1'",
+                     ((unlock_at + timedelta(seconds=2)).isoformat(),)),
+                ):
+                    db.execute(statement, arguments)
+                    db.commit()
+                    with self.assertRaises(publisher.NativeUnlockPending):
+                        dasho_proof()
+                    db.execute("UPDATE tasks SET status=?,completed_at=? WHERE id='source-1'", original_source)
+                    db.commit()
+                db.execute("UPDATE node_check_jobs SET update_before_check=0")
+                db.commit()
+                self.assertEqual(dasho_proof(), before)
                 model = [{"source": name, "job": job, "prefix": prefix, "required": True, "enabled": True}
                          for name, job, prefix in zip(sources, ("job", "second"), ("first", "second"))]
                 with patch.multiple(publisher, REGIONAL=True, POKEMON=None, SOURCE_MODEL=model):
